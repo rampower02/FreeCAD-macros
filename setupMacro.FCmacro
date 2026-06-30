@@ -1,0 +1,310 @@
+import FreeCAD
+import FreeCADGui
+import os
+
+# Handle PySide compatibility across different FreeCAD versions
+try:
+    from PySide6 import QtWidgets, QtCore
+except ImportError:
+    from PySide2 import QtWidgets, QtCore
+
+# ==========================================
+# USER CONFIGURATION: FOLDER STRUCTURE
+# ==========================================
+# Add, remove, or comment out (#) the names of the subfolders 
+# you want the macro to create automatically for every new project.
+# NOTE: The "FreeCAD models" folder is mandatory and hardcoded into the engine.
+
+defaultSubfolders = [
+    "3mf",
+    "Images",
+    "STEP files",
+    "STL file",
+    "test fit models",
+    "PDF Drawings",
+    "G-Code",
+]
+
+defaultUncheckedSubfolders = [
+    "PDF Drawings",
+    "G-Code",
+]
+
+prefPath = "User parameter:BaseApp/Preferences/Macros/ProjectSetup"
+createNewDocumentChoice = "createNewDocument"
+
+# ==========================================
+# MACRO LOGIC (Do not edit below this line unless you know what you are doing)
+# ==========================================
+
+def getSavedDirectory():
+    # Retrieve the path persistently stored in FreeCAD's user preferences
+    param = FreeCAD.ParamGet(prefPath)
+    return param.GetString("BaseDir", "")
+
+def saveDirectory(path):
+    # Store the path persistently in FreeCAD's user preferences
+    param = FreeCAD.ParamGet(prefPath)
+    param.SetString("BaseDir", path)
+
+def getPreferences():
+    return FreeCAD.ParamGet(prefPath)
+
+def getSubfolderPrefKey(folderName):
+    safeName = "".join(char if char.isalnum() else "" for char in folderName)
+    return f"createSubfolder{safeName}"
+
+def isSubfolderEnabled(folderName):
+    # New subfolders default to enabled unless listed as optional/off by default.
+    defaultEnabled = folderName not in defaultUncheckedSubfolders
+    return getPreferences().GetBool(getSubfolderPrefKey(folderName), defaultEnabled)
+
+def saveSubfolderEnabled(folderName, enabled):
+    getPreferences().SetBool(getSubfolderPrefKey(folderName), enabled)
+
+def createNewDocumentWithBody(fileName):
+    doc = FreeCAD.newDocument()
+    doc.Label = fileName
+    try:
+        FreeCADGui.activateWorkbench("PartDesignWorkbench")
+    except Exception:
+        pass
+    body = doc.addObject("PartDesign::Body", "Body")
+    body.Label = "Body"
+    doc.recompute()
+    return doc
+
+def isSamePath(firstPath, secondPath):
+    return os.path.normcase(os.path.abspath(firstPath)) == os.path.normcase(os.path.abspath(secondPath))
+
+def getOpenDocuments():
+    return list(FreeCAD.listDocuments().values())
+
+def describeDocument(doc):
+    label = doc.Label if doc.Label else doc.Name
+    saveState = "saved" if doc.FileName else "unsaved"
+    if doc.FileName:
+        return f"{label} ({saveState}) - {doc.FileName}"
+    return f"{label} ({saveState})"
+
+class ProjectSetupDialog(QtWidgets.QDialog):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("New Project Setup")
+        self.setModal(True)
+        self.resize(500, 480)
+        
+        layout = QtWidgets.QVBoxLayout(self)
+        
+        # Project Name Input
+        self.nameLabel = QtWidgets.QLabel("Project Name (Folder name):")
+        layout.addWidget(self.nameLabel)
+        self.nameInput = QtWidgets.QLineEdit()
+        layout.addWidget(self.nameInput)
+
+        # File Name Input
+        self.fileLabel = QtWidgets.QLabel("FreeCAD File Name (Optional, defaults to Project Name):")
+        layout.addWidget(self.fileLabel)
+        self.fileInput = QtWidgets.QLineEdit()
+        layout.addWidget(self.fileInput)
+        
+        # Directory information and override toggle
+        self.currentDir = getSavedDirectory()
+        displayText = f"Current Base: {self.currentDir}" if self.currentDir else "Current Base: Not set"
+        self.dirLabel = QtWidgets.QLabel(displayText)
+        self.dirLabel.setWordWrap(True) 
+        layout.addWidget(self.dirLabel)
+        
+        # Determine Checkbox state based on persistent memory
+        if self.currentDir:
+            self.changeDirCheckbox = QtWidgets.QCheckBox("Change base directory")
+        else:
+            self.changeDirCheckbox = QtWidgets.QCheckBox("Set base directory (Required)")
+            self.changeDirCheckbox.setChecked(True)
+            self.changeDirCheckbox.setEnabled(False) 
+            
+        layout.addWidget(self.changeDirCheckbox)
+
+        # --- UNIFIED SOURCE DOCUMENT SELECTION ---
+        docLayout = QtWidgets.QVBoxLayout()
+        docGroup = QtWidgets.QGroupBox("Source Document Options")
+        docGroup.setLayout(docLayout)
+        
+        self.sourceDocLabel = QtWidgets.QLabel("Choose document to include in project:")
+        docLayout.addWidget(self.sourceDocLabel)
+        
+        self.sourceDocCombo = QtWidgets.QComboBox()
+        documents = getOpenDocuments()
+        activeDoc = FreeCAD.ActiveDocument
+        activeIndex = 0
+        
+        for index, doc in enumerate(documents):
+            self.sourceDocCombo.addItem(describeDocument(doc), doc.Name)
+            if doc == activeDoc:
+                activeIndex = index
+                
+        self.sourceDocCombo.addItem("Create new document with Part Design Body", createNewDocumentChoice)
+        
+        if not documents:
+            activeIndex = 0
+        self.sourceDocCombo.setCurrentIndex(activeIndex)
+        docLayout.addWidget(self.sourceDocCombo)
+        
+        # Action for already saved files
+        self.docActionLabel = QtWidgets.QLabel("If selected document is already saved elsewhere:")
+        docLayout.addWidget(self.docActionLabel)
+        self.docActionCombo = QtWidgets.QComboBox()
+        self.docActionCombo.addItem("Create Duplicate (Keep original)", "duplicate")
+        self.docActionCombo.addItem("Move File (Delete original)", "move")
+        docLayout.addWidget(self.docActionCombo)
+        
+        layout.addWidget(docGroup)
+        
+        self.sourceDocCombo.currentIndexChanged.connect(self.onSourceDocChanged)
+        self.onSourceDocChanged() # Initialize the correct UI state
+
+        # Optional default subfolders
+        subfoldersGroup = QtWidgets.QGroupBox("Default subfolders")
+        subfoldersLayout = QtWidgets.QVBoxLayout(subfoldersGroup)
+        self.subfolderCheckboxes = {}
+
+        for folderName in defaultSubfolders:
+            checkbox = QtWidgets.QCheckBox(folderName)
+            checkbox.setChecked(isSubfolderEnabled(folderName))
+            subfoldersLayout.addWidget(checkbox)
+            self.subfolderCheckboxes[folderName] = checkbox
+
+        layout.addWidget(subfoldersGroup)
+        
+        # Dialog Action Buttons
+        btnLayout = QtWidgets.QHBoxLayout()
+        self.btnOk = QtWidgets.QPushButton("Create Project")
+        self.btnCancel = QtWidgets.QPushButton("Cancel")
+        btnLayout.addWidget(self.btnOk)
+        btnLayout.addWidget(self.btnCancel)
+        layout.addLayout(btnLayout)
+        
+        # Event Connections
+        self.btnOk.clicked.connect(self.onOk)
+        self.btnCancel.clicked.connect(self.reject)
+
+    def onSourceDocChanged(self):
+        # Dynamically toggle the move/duplicate options based on the chosen document state
+        selectedName = self.sourceDocCombo.currentData()
+        if selectedName == createNewDocumentChoice:
+            self.docActionCombo.setEnabled(False)
+        else:
+            selectedDoc = FreeCAD.getDocument(selectedName)
+            if selectedDoc and selectedDoc.FileName:
+                self.docActionCombo.setEnabled(True)
+            else:
+                self.docActionCombo.setEnabled(False)
+        
+    def onOk(self):
+        projectName = self.nameInput.text().strip()
+        fileName = self.fileInput.text().strip()
+        
+        # VALIDATION 1: Empty Project Name
+        if not projectName:
+            QtWidgets.QMessageBox.warning(self, "Missing Input", "Project name cannot be empty. Please enter a name.")
+            return
+            
+        baseDir = self.currentDir
+        
+        # VALIDATION 2: Directory Selection
+        if self.changeDirCheckbox.isChecked():
+            selectedDir = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Base Directory")
+            if not selectedDir:
+                return 
+            baseDir = os.path.normpath(selectedDir)
+            
+            if not self.currentDir:
+                self.changeDirCheckbox.setEnabled(True)
+                self.changeDirCheckbox.setText("Change base directory")
+            
+            self.currentDir = baseDir
+            saveDirectory(baseDir) 
+            self.dirLabel.setText(f"Current Base: {self.currentDir}")
+            self.changeDirCheckbox.setChecked(False)
+
+        # VALIDATION 3: Duplicate Folder Prevention
+        masterFolder = os.path.join(baseDir, projectName)
+        if os.path.exists(masterFolder):
+            QtWidgets.QMessageBox.critical(self, "Conflict", f"A folder named '{projectName}' already exists in:\n{baseDir}\n\nPlease choose a different project name.")
+            return 
+
+        self.projectName = projectName
+        self.fileName = fileName if fileName else projectName
+        self.baseDir = baseDir
+        self.masterFolder = masterFolder
+        self.selectedSubfolders = []
+
+        for folderName, checkbox in self.subfolderCheckboxes.items():
+            enabled = checkbox.isChecked()
+            saveSubfolderEnabled(folderName, enabled)
+            if enabled:
+                self.selectedSubfolders.append(folderName)
+                
+        # Capture unified doc choices
+        self.selectedDocName = self.sourceDocCombo.currentData()
+        self.savedDocAction = self.docActionCombo.currentData()
+
+        self.accept()
+
+def createProject():
+    dialog = ProjectSetupDialog()
+    
+    if dialog.exec_() == QtWidgets.QDialog.Accepted:
+        fileName = dialog.fileName
+        masterFolder = dialog.masterFolder
+        fcstdPath = os.path.join(masterFolder, "FreeCAD models", f"{fileName}.FCStd")
+        
+        mandatoryFolders = ["FreeCAD models"]
+        allFolders = mandatoryFolders + dialog.selectedSubfolders
+        
+        try:
+            # Generate the folder hierarchy
+            os.makedirs(masterFolder)
+            for sub in allFolders:
+                os.makedirs(os.path.join(masterFolder, sub))
+                
+            FreeCAD.Console.PrintMessage(f"Success: Project structural setup complete in {masterFolder}.\n")
+
+            doc = None
+            if dialog.selectedDocName != createNewDocumentChoice:
+                doc = FreeCAD.getDocument(dialog.selectedDocName)
+
+            if doc is None:
+                doc = createNewDocumentWithBody(fileName)
+                doc.saveAs(fcstdPath)
+                doc.save() # Automatic save before finish
+                FreeCAD.Console.PrintMessage(f"Success: New document with Part Design Body saved as '{os.path.basename(fcstdPath)}'.\n")
+            else:
+                if doc.Label == "Unnamed":
+                    doc.Label = fileName
+
+                originalPath = doc.FileName
+                doc.saveAs(fcstdPath)
+                doc.save() # Automatic save before finish
+
+                if dialog.savedDocAction == "move" and originalPath and not isSamePath(originalPath, fcstdPath):
+                    try:
+                        if os.path.exists(originalPath):
+                            os.remove(originalPath)
+                            FreeCAD.Console.PrintMessage(f"Success: Selected document moved to '{fcstdPath}'.\n")
+                        else:
+                            FreeCAD.Console.PrintWarning(f"Saved in the project folder, but the original file was not found at '{originalPath}'.\n")
+                    except Exception as moveError:
+                        FreeCAD.Console.PrintWarning(
+                            f"Saved in the project folder, but could not remove the original file:\n{moveError}\n"
+                        )
+                elif dialog.savedDocAction == "duplicate" and originalPath:
+                    FreeCAD.Console.PrintMessage(f"Success: Duplicate saved as '{os.path.basename(fcstdPath)}'.\n")
+                else:
+                    FreeCAD.Console.PrintMessage(f"Success: Selected document saved as '{os.path.basename(fcstdPath)}'.\n")
+            
+        except Exception as e:
+            FreeCAD.Console.PrintError(f"Critical failure during project setup: {str(e)}\n")
+
+# Execute the workflow
+createProject()
