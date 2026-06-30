@@ -1,0 +1,1118 @@
+import FreeCAD
+import FreeCADGui
+import os
+import time
+import re
+import math
+
+try:
+    from PySide6 import QtWidgets, QtCore, QtGui
+except ImportError:
+    from PySide2 import QtWidgets, QtCore, QtGui
+
+# ====================
+# USER CONFIGURATION
+# ====================
+defaultFitAll = True
+defaultTransparentBg = False
+defaultBatchMode = True
+hideAssemblyJoints = True     # Hides Joints, Datums, and CoordinateSystems for cleaner screenshots
+
+# Name of the subfolder where screenshots are saved.
+# The macro creates it automatically next to the open .FCStd file if it doesn't exist.
+# Example: if your file is at  C:/Projects/my_part.FCStd
+#          images are saved to C:/Projects/Images/
+# Change "Images" to any folder name you prefer.
+folderImages = "Images"
+
+# If your .FCStd file lives inside a folder with exactly this name, the Images folder
+# is created one level above that folder instead of next to the file.
+# Example: your file is at  C:/Projects/FreeCAD models/my_part.FCStd
+#          without this setting: images go to  C:/Projects/FreeCAD models/Images/
+#          with    this setting: images go to  C:/Projects/Images/
+# Change "FreeCAD models" to match the name of your model subfolder, or leave it as-is
+# if you don't use such a folder structure.
+bypassParentFolder = "FreeCAD models"
+
+# Yaw, Pitch and Roll explanatory image in the UI:
+imageBase64 = "" #temporarily deleted for ease of editing.
+imageScaleFactor = 2.5 # Scaling factor of the UI image above. not meant to be changed
+
+# ==========================================
+# MACRO LOGIC (Do not edit below this line)
+# ==========================================
+
+def getPreferences():
+    param = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Macros/ImageWizard")
+    yawValue = param.GetFloat("camYaw", 30.0)
+    pitchValue = param.GetFloat("camPitch", 0.0)
+    rollValue = param.GetFloat("camRoll", 70.0)
+    return yawValue, pitchValue, rollValue
+
+def savePreferences(yawValue, pitchValue, rollValue):
+    param = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Macros/ImageWizard")
+    param.SetFloat("camYaw", yawValue)
+    param.SetFloat("camPitch", pitchValue)
+    param.SetFloat("camRoll", rollValue)
+
+def sanitizeFileName(nameStr):
+    """Removes illegal OS characters but preserves spaces and original case."""
+    cleanName = re.sub(r'[\\/*?:"<>|]', "", nameStr)
+    return cleanName
+
+def getIncrementedPath(basePath):
+    directoryPath, fileName = os.path.split(basePath)
+    namePart, extPart = os.path.splitext(fileName)
+    counterNum = 1
+    newPath = os.path.join(directoryPath, f"{namePart} ({counterNum}){extPart}")
+    while os.path.exists(newPath):
+        counterNum += 1
+        newPath = os.path.join(directoryPath, f"{namePart} ({counterNum}){extPart}")
+    return newPath
+
+def getMdiArea():
+    mainWindow = FreeCADGui.getMainWindow()
+    if not mainWindow:
+        return None
+    for childElement in mainWindow.findChildren(QtWidgets.QMdiArea):
+        return childElement
+    return None
+
+def isSpreadsheetSubWindow(subWindow):
+    if not subWindow or not subWindow.widget():
+        return False
+    for childElement in subWindow.widget().findChildren(QtWidgets.QWidget):
+        if "ZoomableView" in childElement.metaObject().className():
+            return True
+    return False
+
+def isThreeDSubWindow(subWindow):
+    if not subWindow or not subWindow.widget():
+        return False
+    candidateWidgets = [subWindow.widget()]
+    candidateWidgets.extend(subWindow.widget().findChildren(QtWidgets.QWidget))
+    for childElement in candidateWidgets:
+        className = childElement.metaObject().className()
+        if "View3D" in className or "Inventor" in className:
+            return True
+    return False
+
+def activateSubWindow(mdiArea, subWindow):
+    if not mdiArea or not subWindow:
+        return False
+    mdiArea.setActiveSubWindow(subWindow)
+    subWindow.raise_()
+    subWindow.activateWindow()
+    FreeCADGui.updateGui()
+    QtWidgets.QApplication.processEvents()
+    return True
+
+def activateThreeDView(mdiArea, targetDoc=None):
+    """
+    Bring the 3D sub-window for targetDoc to the front and make it FreeCAD's
+    active view. Also calls FreeCAD.setActiveDocument so that
+    FreeCADGui.ActiveDocument.ActiveView reliably returns a view for that doc.
+    """
+    if not mdiArea:
+        return False
+
+    anyThreeDWindow = None
+    for subWindow in mdiArea.subWindowList():
+        if not isThreeDSubWindow(subWindow):
+            continue
+
+        if anyThreeDWindow is None:
+            anyThreeDWindow = subWindow
+
+        if targetDoc is not None:
+            windowTitle = subWindow.windowTitle()
+            docLabel = targetDoc.Label if hasattr(targetDoc, "Label") else ""
+            docName  = targetDoc.Name  if hasattr(targetDoc, "Name")  else ""
+            if (docLabel and docLabel in windowTitle) or (docName and docName in windowTitle):
+                activateSubWindow(mdiArea, subWindow)
+                # Force FreeCAD's own active-document pointer to match
+                try:
+                    FreeCAD.setActiveDocument(targetDoc.Name)
+                    FreeCADGui.updateGui()
+                    QtWidgets.QApplication.processEvents()
+                except Exception:
+                    pass
+                return True
+        else:
+            return activateSubWindow(mdiArea, subWindow)
+
+    # Fallback: use any 3D window we found
+    if anyThreeDWindow:
+        activateSubWindow(mdiArea, anyThreeDWindow)
+        if targetDoc is not None:
+            try:
+                FreeCAD.setActiveDocument(targetDoc.Name)
+                FreeCADGui.updateGui()
+                QtWidgets.QApplication.processEvents()
+            except Exception:
+                pass
+        return True
+
+    return False
+
+def getActiveDocAndKind():
+    """
+    Returns (doc, isSpreadsheetContext, activeSheet).
+    isSpreadsheetContext = True when the user launched the macro
+    while a spreadsheet sub-window was focused.
+    activeSheet = the Spreadsheet::Sheet object or None.
+    """
+    doc = FreeCAD.ActiveDocument
+    mdiArea = getMdiArea()
+
+    activeSheet = None
+    isSpreadsheetContext = False
+
+    if mdiArea:
+        subWin = mdiArea.activeSubWindow()
+        if subWin and isSpreadsheetSubWindow(subWin):
+            isSpreadsheetContext = True
+            if doc:
+                title = subWin.windowTitle()
+                for obj in doc.Objects:
+                    resolved = obj
+                    while hasattr(resolved, "LinkedObject") and resolved.LinkedObject is not None:
+                        resolved = resolved.LinkedObject
+                    if "Spreadsheet" in resolved.TypeId:
+                        if resolved.Label in title or resolved.Name in title:
+                            activeSheet = resolved
+                            break
+                if activeSheet is None:
+                    for obj in doc.Objects:
+                        resolved = obj
+                        while hasattr(resolved, "LinkedObject") and resolved.LinkedObject is not None:
+                            resolved = resolved.LinkedObject
+                        if "Spreadsheet" in resolved.TypeId:
+                            activeSheet = resolved
+                            break
+
+    return doc, isSpreadsheetContext, activeSheet
+
+class ImageWizardDialog(QtWidgets.QDialog):
+    def __init__(self, isSpreadsheetContext=False):
+        super().__init__()
+        self.setWindowTitle("Image Capturing Wizard")
+        self.setModal(True)
+        
+        mainLayout = QtWidgets.QVBoxLayout(self)
+        
+        # --- 1. CAMERA PERSPECTIVE ---
+        camGroup = QtWidgets.QGroupBox("Camera perspective")
+        camGroupLayout = QtWidgets.QVBoxLayout()
+        
+        camTopLayout = QtWidgets.QHBoxLayout()
+        
+        self.imageLabel = QtWidgets.QLabel()
+        self.imageLabel.setAlignment(QtCore.Qt.AlignCenter)
+        
+        baseWidth = 180
+        baseHeight = 100
+        targetWidth = int(baseWidth * imageScaleFactor)
+        targetHeight = int(baseHeight * imageScaleFactor)
+        
+        self.imageLabel.setFixedSize(targetWidth, targetHeight)
+        
+        if imageBase64:
+            try:
+                cleanBase64 = imageBase64.split(",")[-1] if "," in imageBase64 else imageBase64
+                imgData = QtCore.QByteArray.fromBase64(cleanBase64.encode('utf-8'))
+                pixmap = QtGui.QPixmap()
+                pixmap.loadFromData(imgData)
+                scaledPixmap = pixmap.scaled(self.imageLabel.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+                self.imageLabel.setPixmap(scaledPixmap)
+            except Exception:
+                self.imageLabel.setText("Image Load Error")
+                self.imageLabel.setStyleSheet("background-color: #e0e0e0; border: 1px solid #a0a0a0; color: #505050;")
+        else:
+            self.imageLabel.setText("Paste Base64\nin Code")
+            self.imageLabel.setStyleSheet("background-color: #e0e0e0; border: 1px solid #a0a0a0; color: #505050;")
+            
+        camTopLayout.addWidget(self.imageLabel)
+        
+        camGridLayout = QtWidgets.QGridLayout()
+        savedYaw, savedPitch, savedRoll = getPreferences()
+        
+        self.spinYaw = QtWidgets.QDoubleSpinBox(); self.spinYaw.setRange(-360, 360); self.spinYaw.setValue(savedYaw)
+        self.spinPitch = QtWidgets.QDoubleSpinBox(); self.spinPitch.setRange(-360, 360); self.spinPitch.setValue(savedPitch)
+        self.spinRoll = QtWidgets.QDoubleSpinBox(); self.spinRoll.setRange(-360, 360); self.spinRoll.setValue(savedRoll)
+        
+        self.spinYaw.setFixedWidth(80)
+        self.spinPitch.setFixedWidth(80)
+        self.spinRoll.setFixedWidth(80)
+        
+        camGridLayout.addWidget(QtWidgets.QLabel("Yaw:"), 0, 0)
+        camGridLayout.addWidget(self.spinYaw, 0, 1)
+        camGridLayout.addWidget(QtWidgets.QLabel("°"), 0, 2)
+        
+        camGridLayout.addWidget(QtWidgets.QLabel("Pitch:"), 1, 0)
+        camGridLayout.addWidget(self.spinPitch, 1, 1)
+        camGridLayout.addWidget(QtWidgets.QLabel("°"), 1, 2)
+        
+        camGridLayout.addWidget(QtWidgets.QLabel("Roll:"), 2, 0)
+        camGridLayout.addWidget(self.spinRoll, 2, 1)
+        camGridLayout.addWidget(QtWidgets.QLabel("°"), 2, 2)
+        
+        camGridLayout.setColumnStretch(3, 1)
+        camTopLayout.addLayout(camGridLayout)
+
+        if isSpreadsheetContext:
+            for w in [self.spinYaw, self.spinPitch, self.spinRoll, self.imageLabel]:
+                w.setEnabled(False)
+            camGroup.setToolTip("Camera settings are not used for spreadsheet captures.")
+
+        camGroupLayout.addLayout(camTopLayout)
+        
+        btnLayoutCam = QtWidgets.QHBoxLayout()
+        self.btnGetCam = QtWidgets.QPushButton("Get Current View")
+        self.btnSetCam = QtWidgets.QPushButton("Test View")
+        self.btnSaveDef = QtWidgets.QPushButton("Set as Default")
+        self.btnLoadDef = QtWidgets.QPushButton("Restore Default")
+        
+        self.btnGetCam.clicked.connect(self.readCamera)
+        self.btnSetCam.clicked.connect(self.applyCamera)
+        self.btnSaveDef.clicked.connect(self.saveAsDefault)
+        self.btnLoadDef.clicked.connect(self.loadDefault)
+        
+        btnLayoutCam.addWidget(self.btnGetCam)
+        btnLayoutCam.addWidget(self.btnSetCam)
+        btnLayoutCam.addWidget(self.btnSaveDef)
+        btnLayoutCam.addWidget(self.btnLoadDef)
+        
+        if isSpreadsheetContext:
+            for btn in [self.btnGetCam, self.btnSetCam, self.btnSaveDef, self.btnLoadDef]:
+                btn.setEnabled(False)
+        
+        camGroupLayout.addLayout(btnLayoutCam)
+        camGroup.setLayout(camGroupLayout)
+        mainLayout.addWidget(camGroup)
+
+        # --- 2. CAPTURE MODE & OPTIONS ---
+        optGroup = QtWidgets.QGroupBox("Capture mode and options")
+        optLayout = QtWidgets.QVBoxLayout()
+        
+        modeLayout = QtWidgets.QHBoxLayout()
+        modeLayout.addWidget(QtWidgets.QLabel("Mode:"))
+        self.comboMode = QtWidgets.QComboBox()
+        self.comboMode.addItem("Single Shot (Capture current screen or selection)")
+        self.comboMode.addItem("Auto-Capture All Parts (Isolates and shoots every item in tree)")
+
+        if isSpreadsheetContext:
+            self.comboMode.setCurrentIndex(0)
+            self.comboMode.setEnabled(False)
+            self.comboMode.setToolTip("Batch mode is not available when a spreadsheet is active.")
+        elif defaultBatchMode:
+            self.comboMode.setCurrentIndex(1)
+
+        modeLayout.addWidget(self.comboMode)
+        optLayout.addLayout(modeLayout)
+
+        self.fileNameLayout = QtWidgets.QHBoxLayout()
+        self.fileNameLayout.addWidget(QtWidgets.QLabel("Single Shot Custom Name:"))
+        self.lineFileName = QtWidgets.QLineEdit()
+        self.lineFileName.setPlaceholderText("Leave empty to use selection or document name")
+        self.fileNameLayout.addWidget(self.lineFileName)
+        optLayout.addLayout(self.fileNameLayout)
+
+        lineDivider = QtWidgets.QFrame()
+        lineDivider.setFrameShape(QtWidgets.QFrame.HLine)
+        lineDivider.setFrameShadow(QtWidgets.QFrame.Sunken)
+        optLayout.addWidget(lineDivider)
+        
+        self.chkFit = QtWidgets.QCheckBox("Auto 'Fit All' before capture")
+        self.chkFit.setChecked(defaultFitAll)
+        optLayout.addWidget(self.chkFit)
+        
+        self.chkTransp = QtWidgets.QCheckBox("Transparent Background")
+        self.chkTransp.setChecked(defaultTransparentBg)
+        optLayout.addWidget(self.chkTransp)
+        
+        optGroup.setLayout(optLayout)
+        mainLayout.addWidget(optGroup)
+
+        self.comboMode.currentIndexChanged.connect(self.updateUIStates)
+        self.updateUIStates() 
+
+        # --- 3. ACTION BUTTONS ---
+        btnLayoutAction = QtWidgets.QHBoxLayout()
+        self.btnRun = QtWidgets.QPushButton("Execute Capture")
+        self.btnCancel = QtWidgets.QPushButton("Cancel")
+        btnLayoutAction.addWidget(self.btnRun)
+        btnLayoutAction.addWidget(self.btnCancel)
+        mainLayout.addLayout(btnLayoutAction)
+        
+        self.btnRun.setDefault(True)
+        self.btnRun.clicked.connect(self.accept)
+        self.btnCancel.clicked.connect(self.reject)
+        
+        self.setMinimumSize(500, targetHeight + 250)
+
+    def updateUIStates(self):
+        isBatch = self.comboMode.currentIndex() == 1
+        self.lineFileName.setEnabled(not isBatch)
+
+    def readCamera(self):
+        try:
+            activeView = FreeCADGui.ActiveDocument.ActiveView
+            if activeView:
+                camRotation = activeView.getCameraOrientation()
+                yawVal, pitchVal, rollVal = camRotation.getYawPitchRoll()
+                self.spinYaw.setValue(yawVal)
+                self.spinPitch.setValue(pitchVal)
+                self.spinRoll.setValue(rollVal)
+        except Exception:
+            pass
+
+    def applyCamera(self):
+        try:
+            activeView = FreeCADGui.ActiveDocument.ActiveView
+            if activeView:
+                yawVal = self.spinYaw.value()
+                pitchVal = self.spinPitch.value()
+                rollVal = self.spinRoll.value()
+                activeView.setCameraOrientation(FreeCAD.Rotation(yawVal, pitchVal, rollVal))
+                FreeCADGui.updateGui()
+        except Exception:
+            pass
+            
+    def saveAsDefault(self):
+        savePreferences(self.spinYaw.value(), self.spinPitch.value(), self.spinRoll.value())
+
+    def loadDefault(self):
+        yawVal, pitchVal, rollVal = getPreferences()
+        self.spinYaw.setValue(yawVal)
+        self.spinPitch.setValue(pitchVal)
+        self.spinRoll.setValue(rollVal)
+        self.applyCamera()
+
+def getObjectBoundBox(targetObj):
+    """Return a combined bound box for objects that expose shape geometry."""
+    candidateObjects = [targetObj]
+    if hasattr(targetObj, "LinkedObject") and targetObj.LinkedObject is not None:
+        candidateObjects.append(targetObj.LinkedObject)
+    if hasattr(targetObj, "OutListRecursive"):
+        candidateObjects.extend(targetObj.OutListRecursive)
+
+    combinedBox = None
+    for candidateObj in candidateObjects:
+        if not hasattr(candidateObj, "Shape"):
+            continue
+        shapeObj = candidateObj.Shape
+        if not shapeObj or shapeObj.isNull():
+            continue
+
+        shapeBox = shapeObj.BoundBox
+        if shapeBox.XLength <= 0 and shapeBox.YLength <= 0 and shapeBox.ZLength <= 0:
+            continue
+
+        if combinedBox is None:
+            combinedBox = FreeCAD.BoundBox(
+                shapeBox.XMin, shapeBox.YMin, shapeBox.ZMin,
+                shapeBox.XMax, shapeBox.YMax, shapeBox.ZMax
+            )
+        else:
+            combinedBox.add(shapeBox)
+
+    return combinedBox
+
+def getCanvasSizeFromObjectBoundingBox(targetObj, activeView):
+    if not targetObj:
+        return activeView.getSize()
+
+    boundBox = getObjectBoundBox(targetObj)
+    if not boundBox:
+        return activeView.getSize()
+
+    xLength = max(boundBox.XLength, 0)
+    yLength = max(boundBox.YLength, 0)
+    zLength = max(boundBox.ZLength, 0)
+
+    baseDiagonal = math.sqrt((xLength ** 2) + (yLength ** 2))
+    verticalDiagonal = max(
+        math.sqrt((xLength ** 2) + (zLength ** 2)),
+        math.sqrt((yLength ** 2) + (zLength ** 2))
+    )
+
+    if baseDiagonal <= 0 or verticalDiagonal <= 0:
+        return activeView.getSize()
+
+    aspectRatio = baseDiagonal / verticalDiagonal
+    aspectRatio = max(0.45, min(aspectRatio, 2.4))
+
+    longSidePixels = 1800
+    if aspectRatio >= 1:
+        imageWidth = longSidePixels
+        imageHeight = int(longSidePixels / aspectRatio)
+    else:
+        imageHeight = longSidePixels
+        imageWidth = int(longSidePixels * aspectRatio)
+
+    return max(imageWidth, 700), max(imageHeight, 700)
+
+def takeScreenshot(activeView, filePath, fitAll, isTransparent, targetObj=None):
+    if fitAll:
+        activeView.fitAll()
+        
+    FreeCADGui.Selection.clearSelection()
+    QtGui.QCursor.setPos(0, 0)
+                
+    FreeCADGui.updateGui()
+    time.sleep(0.15) 
+    FreeCADGui.updateGui()
+
+    viewSize = getCanvasSizeFromObjectBoundingBox(targetObj, activeView)
+    bgType = "Transparent" if isTransparent else "Current"
+    activeView.saveImage(filePath, viewSize[0], viewSize[1], bgType)
+
+def captureSpreadsheet(actualSheet, filePath, mainWindow, currentMdiArea):
+    """
+    Opens the spreadsheet (if not already open), scrolls it to the top-left,
+    resizes the widget so every used cell is visible, grabs the pixmap and
+    saves it.  Returns True on success, False on failure.
+    """
+    sheetDoc = actualSheet.Document
+
+    # Measure used area
+    maxUsedRow = 0
+    maxUsedCol = 0
+    for propertyName in actualSheet.PropertiesList:
+        # Strict regex: 1-2 uppercase letters followed by digits only
+        cellMatch = re.match(r'^([A-Z]{1,2})(\d+)$', propertyName)
+        if cellMatch:
+            colStr = cellMatch.group(1)
+            rowNumber = int(cellMatch.group(2))
+            colNum = 0
+            for char in colStr:
+                colNum = colNum * 26 + (ord(char) - ord('A')) + 1
+            if rowNumber > maxUsedRow:
+                maxUsedRow = rowNumber
+            if colNum > maxUsedCol:
+                maxUsedCol = colNum
+
+    # Hard Clamp Limits: prevent Qt QPixmap out-of-memory crashes
+    usedRowsCount = min(maxUsedRow if maxUsedRow > 0 else 5, 800)
+    usedColsCount = min(maxUsedCol if maxUsedCol > 0 else 5, 50)
+
+    # Check if already open
+    wasSpreadsheetAlreadyOpen = False
+    if currentMdiArea:
+        for subWindow in currentMdiArea.subWindowList():
+            windowTitle = subWindow.windowTitle()
+            if actualSheet.Label in windowTitle or actualSheet.Name in windowTitle:
+                wasSpreadsheetAlreadyOpen = True
+                break
+
+    # Open the spreadsheet view
+    FreeCADGui.getDocument(sheetDoc.Name).setEdit(actualSheet.Name)
+    FreeCADGui.updateGui()
+    QtWidgets.QApplication.processEvents()
+
+    deadlineTime = time.time() + 2.0
+    activeWindow = None
+    while time.time() < deadlineTime:
+        FreeCADGui.updateGui()
+        QtWidgets.QApplication.processEvents()
+        candidate = currentMdiArea.activeSubWindow() if currentMdiArea else None
+        if candidate and isSpreadsheetSubWindow(candidate):
+            activeWindow = candidate
+            break
+        time.sleep(0.05)
+
+    if not activeWindow:
+        FreeCADGui.getDocument(sheetDoc.Name).resetEdit()
+        return False
+
+    innerWidget = activeWindow.widget()
+    if not innerWidget:
+        FreeCADGui.getDocument(sheetDoc.Name).resetEdit()
+        return False
+
+    # ------------------------------------------------------------------
+    # FIX: scroll the spreadsheet to the very top-left before measuring
+    # or resizing anything.  If the user had scrolled down/right before
+    # launching the macro, the grab would be cropped at the top or left.
+    # We do this by scrolling every QAbstractScrollArea we can find inside
+    # the sub-window to position (0, 0).
+    # ------------------------------------------------------------------
+    for scrollArea in innerWidget.findChildren(QtWidgets.QAbstractScrollArea):
+        hBar = scrollArea.horizontalScrollBar()
+        vBar = scrollArea.verticalScrollBar()
+        if hBar:
+            hBar.setValue(0)
+        if vBar:
+            vBar.setValue(0)
+    # Drive any item view (the actual cell grid) to its top-left cell. This is
+    # more reliable than scrollbars alone for QTableView-based spreadsheets and
+    # for zoomable graphics views, where a leftover scroll offset clips the grab.
+    for itemView in innerWidget.findChildren(QtWidgets.QAbstractItemView):
+        try:
+            model = itemView.model()
+            if model and model.rowCount() > 0 and model.columnCount() > 0:
+                itemView.scrollTo(model.index(0, 0),
+                                  QtWidgets.QAbstractItemView.PositionAtTop)
+        except Exception:
+            pass
+    FreeCADGui.updateGui()
+    QtWidgets.QApplication.processEvents()
+    time.sleep(0.05)
+
+    zoomView = None
+    for child in innerWidget.findChildren(QtWidgets.QWidget):
+        if "ZoomableView" in child.metaObject().className():
+            zoomView = child
+            break
+
+    if zoomView:
+        # UI overhead (formula bar, scrollbars, column/row headers)
+        dynamicBuffer = innerWidget.height() - zoomView.height()
+
+        # Measure actual row height from the live widget
+        actualRowHeight = 0
+        actualColWidth = 0
+        for tableChild in zoomView.findChildren(QtWidgets.QAbstractItemView):
+            vHeader = tableChild.verticalHeader()
+            hHeader = tableChild.horizontalHeader()
+            if vHeader and vHeader.count() > 0:
+                actualRowHeight = vHeader.sectionSize(0)
+            if hHeader and hHeader.count() > 0:
+                # Sum the widths of every used column
+                for c in range(usedColsCount):
+                    actualColWidth += hHeader.sectionSize(c)
+            if actualRowHeight > 0:
+                break
+        if actualRowHeight <= 0:
+            actualRowHeight = 30
+
+        # +1 extra row so the last row's bottom border is never clipped
+        targetZoomHeight = (usedRowsCount + 1) * actualRowHeight
+        contentTotalHeight = targetZoomHeight + dynamicBuffer
+
+        # Width: use the real measured column widths when available;
+        # fall back to an estimated 250 px per column.
+        horizontalBuffer = innerWidget.width() - zoomView.width()
+        if actualColWidth > 0:
+            contentTotalWidth = actualColWidth + horizontalBuffer + 40  # +40 for row-number header
+        else:
+            appWindowWidth = mainWindow.width() if mainWindow else 1600
+            dataRequiredWidth = (usedColsCount * 250) + 100
+            contentTotalWidth = max(appWindowWidth, dataRequiredWidth)
+    else:
+        # Fallback when ZoomableView is not found
+        contentTotalHeight = (usedRowsCount * 30) + 150
+        contentTotalWidth = mainWindow.width() if mainWindow else 1600
+
+    originalMinSize = innerWidget.minimumSize()
+    originalMaxSize = innerWidget.maximumSize()
+    originalSize = innerWidget.size()
+
+    targetSize = QtCore.QSize(contentTotalWidth, contentTotalHeight)
+    innerWidget.setMinimumSize(targetSize)
+    innerWidget.setMaximumSize(targetSize)
+
+    if innerWidget.layout():
+        innerWidget.layout().update()
+    FreeCADGui.updateGui()
+    QtWidgets.QApplication.processEvents()
+    time.sleep(0.4)
+
+    # Scroll to top-left again after resize, in case the resize triggered scrolling
+    for scrollArea in innerWidget.findChildren(QtWidgets.QAbstractScrollArea):
+        hBar = scrollArea.horizontalScrollBar()
+        vBar = scrollArea.verticalScrollBar()
+        if hBar:
+            hBar.setValue(0)
+        if vBar:
+            vBar.setValue(0)
+    FreeCADGui.updateGui()
+    QtWidgets.QApplication.processEvents()
+    time.sleep(0.1)
+
+    capturedPixmap = innerWidget.grab()
+
+    # Restore constraints
+    innerWidget.setMinimumSize(originalMinSize)
+    innerWidget.setMaximumSize(originalMaxSize)
+    innerWidget.resize(originalSize)
+
+    capturedPixmap.save(filePath, "PNG")
+
+    FreeCADGui.getDocument(sheetDoc.Name).resetEdit()
+    if not wasSpreadsheetAlreadyOpen:
+        FreeCADGui.runCommand("Std_CloseActiveWindow")
+
+    FreeCADGui.updateGui()
+    time.sleep(0.2)
+    return True
+
+def getImgDir(activeDoc):
+    docDir = os.path.dirname(activeDoc.FileName)
+    if os.path.basename(docDir) == bypassParentFolder:
+        projectRoot = os.path.dirname(docDir)
+    else:
+        projectRoot = docDir
+    imgDir = os.path.join(projectRoot, folderImages)
+    os.makedirs(imgDir, exist_ok=True)
+    return imgDir
+
+def collectPartsAndBodies(doc):
+    """
+    Return all capturable objects that live in THIS document and render in its
+    own 3D view: Bodies, Parts, Assemblies, Spreadsheets, and App::Links.
+
+    NOTE: We intentionally do NOT recurse into linked sub-documents. In a
+    typical assembly the parts (outer bin, inner bin, lid, ...) are pulled in
+    as App::Links, and those links render inside the assembly's own 3D view.
+    The source sub-documents usually have no 3D window of their own, so trying
+    to switch to them produced blank/failed captures. Capturing the links here,
+    in the assembly view, is the correct and reliable approach.
+    """
+    result = []
+    seen = set()
+
+    for obj in doc.Objects:
+        if obj.Name in seen:
+            continue
+
+        isSpreadsheetLink = (obj.TypeId == "Spreadsheet::Sheet" or
+            (hasattr(obj, "LinkedObject") and obj.LinkedObject is not None and
+             "Spreadsheet" in obj.LinkedObject.TypeId))
+        isUseful = (obj.TypeId in ["PartDesign::Body", "App::Part", "Part::Feature",
+            "App::Link", "Assembly::AssemblyObject"] or isSpreadsheetLink)
+        isUnwanted = "JointGroup" in obj.TypeId
+
+        if isUseful and not isUnwanted:
+            seen.add(obj.Name)
+            result.append(obj)
+
+    return result
+
+
+def buildVisibilitySnapshot():
+    """Snapshot Visibility for every object in every open document."""
+    snapshot = {}   # key: (docName, objName) → bool
+    for doc in FreeCAD.listDocuments().values():
+        for obj in doc.Objects:
+            if hasattr(obj, "ViewObject") and obj.ViewObject:
+                snapshot[(doc.Name, obj.Name)] = obj.ViewObject.Visibility
+    return snapshot
+
+def restoreVisibilitySnapshot(snapshot):
+    """Restore visibility across all open documents from a snapshot."""
+    for doc in FreeCAD.listDocuments().values():
+        for obj in doc.Objects:
+            key = (doc.Name, obj.Name)
+            if hasattr(obj, "ViewObject") and obj.ViewObject and key in snapshot:
+                obj.ViewObject.Visibility = snapshot[key]
+
+def forceShowWithAncestors(targetObj):
+    """
+    Make targetObj visible AND force every ancestor container
+    (App::Part, App::Link, Assembly, GeoFeatureGroup) visible too.
+
+    FreeCAD visibility is hierarchical: a body whose own Visibility is True
+    still renders blank if any parent container is hidden. This walks up the
+    InList chain and un-hides each container so a body that was hidden by
+    default (or nested in a hidden Part) is actually drawn.
+    """
+    if hasattr(targetObj, "ViewObject") and targetObj.ViewObject:
+        targetObj.ViewObject.Visibility = True
+
+    visited = set()
+    stack = [targetObj]
+    while stack:
+        current = stack.pop()
+        for parent in getattr(current, "InList", []):
+            if parent.Name in visited:
+                continue
+            visited.add(parent.Name)
+            isContainer = parent.TypeId in (
+                "App::Part", "App::Link", "App::DocumentObjectGroup",
+                "Assembly::AssemblyObject", "App::LinkGroup"
+            ) or "GeoFeatureGroup" in parent.TypeId or "Group" in parent.TypeId
+            if isContainer:
+                if hasattr(parent, "ViewObject") and parent.ViewObject:
+                    parent.ViewObject.Visibility = True
+                stack.append(parent)
+
+def getViewForDoc(targetDoc, mdiArea):
+    """
+    Return a 3D view that belongs specifically to targetDoc, independent of
+    the global ActiveDocument pointer.
+
+    Tries (in order):
+      1. The Gui document's own ActiveView, if it is a 3D view.
+      2. Any matching 3D MDI sub-window for that document.
+    Returns None if targetDoc genuinely has no 3D view open.
+    """
+    try:
+        guiDoc = FreeCADGui.getDocument(targetDoc.Name)
+    except Exception:
+        guiDoc = None
+
+    if guiDoc is not None:
+        try:
+            view = guiDoc.ActiveView
+            if view and "View3D" in view.__class__.__name__:
+                return view
+        except Exception:
+            pass
+
+    # Fall back to scanning MDI sub-windows whose title matches the document
+    if mdiArea:
+        docLabel = getattr(targetDoc, "Label", "")
+        docName = getattr(targetDoc, "Name", "")
+        for subWindow in mdiArea.subWindowList():
+            if not isThreeDSubWindow(subWindow):
+                continue
+            title = subWindow.windowTitle()
+            if (docLabel and docLabel in title) or (docName and docName in title):
+                activateSubWindow(mdiArea, subWindow)
+                if guiDoc is not None:
+                    try:
+                        v = guiDoc.ActiveView
+                        if v and "View3D" in v.__class__.__name__:
+                            return v
+                    except Exception:
+                        pass
+
+    # Last resort: whatever ActiveView the gui doc reports (may be None)
+    if guiDoc is not None:
+        try:
+            return guiDoc.ActiveView
+        except Exception:
+            return None
+    return None
+
+def runImageWizard():
+    # Guard: no document open at all (FreeCAD home screen)
+    if not FreeCAD.ActiveDocument:
+        QtWidgets.QMessageBox.information(
+            None, "No Document Open",
+            "Please open a FreeCAD document first before running this macro."
+        )
+        return
+
+    activeDoc = FreeCAD.ActiveDocument
+
+    # Guard: document exists but has never been saved → no path to save images next to
+    if not activeDoc.FileName:
+        QtWidgets.QMessageBox.critical(
+            None, "Unsaved Document",
+            "Please save the document first to establish the project directory."
+        )
+        return
+
+    # Detect whether we were launched from a spreadsheet sub-window
+    activeDoc, isSpreadsheetContext, launchedFromSheet = getActiveDocAndKind()
+
+    mdiArea = getMdiArea()
+    originalActiveSubWindow = mdiArea.activeSubWindow() if mdiArea else None
+
+    if not isSpreadsheetContext:
+        activeView = FreeCADGui.ActiveDocument.ActiveView
+        if not activeView:
+            QtWidgets.QMessageBox.warning(None, "No View", "No 3D view active.")
+            return
+
+    wizardDialog = ImageWizardDialog(isSpreadsheetContext=isSpreadsheetContext)
+    if wizardDialog.exec() != QtWidgets.QDialog.Accepted:
+        return
+
+    if not isSpreadsheetContext:
+        wizardDialog.applyCamera()
+
+    imgDir = getImgDir(activeDoc)
+
+    isBatch = wizardDialog.comboMode.currentIndex() == 1
+    fitAll = wizardDialog.chkFit.isChecked()
+    isTransp = wizardDialog.chkTransp.isChecked()
+    savePreferences(wizardDialog.spinYaw.value(), wizardDialog.spinPitch.value(), wizardDialog.spinRoll.value())
+
+    try:
+        # =====================================================================
+        # SINGLE SHOT MODE
+        # =====================================================================
+        if not isBatch:
+            customName = wizardDialog.lineFileName.text().strip()
+
+            # --- Spreadsheet single-shot ---
+            if isSpreadsheetContext and launchedFromSheet:
+                targetSheet = launchedFromSheet
+                baseName = sanitizeFileName(customName if customName else targetSheet.Label)
+                filePath = os.path.join(imgDir, f"{baseName}.png")
+
+                if os.path.exists(filePath):
+                    msgBox = QtWidgets.QMessageBox()
+                    msgBox.setWindowTitle("File Conflict")
+                    msgBox.setIcon(QtWidgets.QMessageBox.Question)
+                    msgBox.setText(f"The image '{os.path.basename(filePath)}' already exists.")
+                    msgBox.setInformativeText("Do you want to overwrite it?\n\nSelecting 'No' will save it as a new file e.g., (1).")
+                    msgBox.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.Cancel)
+                    msgBox.setDefaultButton(QtWidgets.QMessageBox.No)
+                    userChoice = msgBox.exec()
+                    if userChoice == QtWidgets.QMessageBox.Cancel:
+                        FreeCAD.Console.PrintMessage("Single capture cancelled by user.\n")
+                        return
+                    elif userChoice == QtWidgets.QMessageBox.No:
+                        filePath = getIncrementedPath(filePath)
+
+                mainWindow = FreeCADGui.getMainWindow()
+                ok = captureSpreadsheet(targetSheet, filePath, mainWindow, mdiArea)
+                if ok:
+                    FreeCAD.Console.PrintMessage(f"Saved Spreadsheet Image: {filePath}\n")
+                else:
+                    QtWidgets.QMessageBox.warning(None, "Capture Failed",
+                        f"Could not capture spreadsheet '{targetSheet.Label}'.")
+                return
+
+            # --- 3D single-shot ---
+            targetObj = None
+            if customName:
+                baseName = sanitizeFileName(customName)
+            else:
+                selection = FreeCADGui.Selection.getSelection()
+                if selection:
+                    targetObj = selection[0]
+                    baseName = sanitizeFileName(selection[0].Label)
+                else:
+                    baseName = sanitizeFileName(activeDoc.Label)
+
+            filePath = os.path.join(imgDir, f"{baseName}.png")
+
+            if os.path.exists(filePath):
+                msgBox = QtWidgets.QMessageBox()
+                msgBox.setWindowTitle("File Conflict")
+                msgBox.setIcon(QtWidgets.QMessageBox.Question)
+                msgBox.setText(f"The image '{os.path.basename(filePath)}' already exists.")
+                msgBox.setInformativeText("Do you want to overwrite it?\n\nSelecting 'No' will save it as a new file e.g., (1).")
+                msgBox.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.Cancel)
+                msgBox.setDefaultButton(QtWidgets.QMessageBox.No)
+                userChoice = msgBox.exec()
+                if userChoice == QtWidgets.QMessageBox.Cancel:
+                    FreeCAD.Console.PrintMessage("Single capture cancelled by user.\n")
+                    return
+                elif userChoice == QtWidgets.QMessageBox.No:
+                    filePath = getIncrementedPath(filePath)
+
+            visibilityState = buildVisibilitySnapshot()
+            try:
+                if targetObj is not None:
+                    partsAndBodies = collectPartsAndBodies(activeDoc)
+                    isAssemblyContainer = "Assembly" in targetObj.TypeId
+                    objDoc = targetObj.Document
+
+                    for sceneObj in objDoc.Objects:
+                        if hasattr(sceneObj, "ViewObject") and sceneObj.ViewObject:
+                            if isAssemblyContainer:
+                                if sceneObj in partsAndBodies:
+                                    sceneObj.ViewObject.Visibility = True
+                            else:
+                                if sceneObj in partsAndBodies:
+                                    isSceneContainer = "Assembly" in sceneObj.TypeId
+                                    if isSceneContainer:
+                                        sceneObj.ViewObject.Visibility = True
+                                    else:
+                                        sceneObj.ViewObject.Visibility = (sceneObj == targetObj)
+                                else:
+                                    sceneObj.ViewObject.Visibility = False
+
+                    # Force the target (and its whole container chain) visible,
+                    # even if it or a parent Part/Link was hidden by default.
+                    forceShowWithAncestors(targetObj)
+
+                    if hideAssemblyJoints:
+                        for clutterObj in objDoc.Objects:
+                            if hasattr(clutterObj, "ViewObject") and clutterObj.ViewObject:
+                                isClutter = ("Joint" in clutterObj.TypeId or
+                                             "Datum" in clutterObj.TypeId or
+                                             "CoordinateSystem" in clutterObj.TypeId)
+                                if isClutter:
+                                    clutterObj.ViewObject.Visibility = False
+
+                    FreeCADGui.updateGui()
+                    QtWidgets.QApplication.processEvents()
+                    time.sleep(0.1)
+                    FreeCADGui.updateGui()
+
+                    activateThreeDView(mdiArea, objDoc)
+                    activeView = getViewForDoc(objDoc, mdiArea)
+                    if not activeView:
+                        QtWidgets.QMessageBox.warning(None, "No View",
+                            f"No 3D view is open for document '{objDoc.Label}'.\n"
+                            "Open that document's 3D window and try again.")
+                        return
+                else:
+                    activateThreeDView(mdiArea, activeDoc)
+                    activeView = getViewForDoc(activeDoc, mdiArea)
+
+                takeScreenshot(activeView, filePath, fitAll, isTransp, targetObj)
+                FreeCAD.Console.PrintMessage(f"Saved Image: {filePath}\n")
+            finally:
+                restoreVisibilitySnapshot(visibilityState)
+                FreeCADGui.Selection.clearSelection()
+
+        # =====================================================================
+        # BATCH MODE
+        # =====================================================================
+        else:
+            partsAndBodies = collectPartsAndBodies(activeDoc)
+            
+            if not partsAndBodies:
+                QtWidgets.QMessageBox.warning(None, "No Parts", "No valid bodies, parts, or assemblies found in the tree for auto-capture.")
+                return
+
+            # Snapshot visibility across ALL open documents before we touch anything
+            visibilityState = buildVisibilitySnapshot()
+
+            overwriteAll = False
+            autoIncrementAll = False
+
+            try:
+                for targetObj in partsAndBodies:
+                    if not hasattr(targetObj, "ViewObject") or targetObj.ViewObject is None:
+                        continue
+                    
+                    safeName = sanitizeFileName(targetObj.Label)
+                    filePath = os.path.join(imgDir, f"{safeName}.png")
+
+                    FreeCADGui.getMainWindow().statusBar().showMessage(f"Image Wizard: Capturing {targetObj.Label}...")
+                    FreeCADGui.updateGui()
+
+                    if os.path.exists(filePath):
+                        if autoIncrementAll:
+                            filePath = getIncrementedPath(filePath)
+                        elif not overwriteAll:
+                            msgBox = QtWidgets.QMessageBox()
+                            msgBox.setWindowTitle("File Conflict")
+                            msgBox.setIcon(QtWidgets.QMessageBox.Question)
+                            msgBox.setText(f"The image '{os.path.basename(filePath)}' already exists.")
+                            msgBox.setInformativeText("Do you want to overwrite it?\n\nSelecting 'No' will save it as a new file e.g., (1).")
+                            msgBox.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.YesToAll | 
+                                                      QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.NoToAll | 
+                                                      QtWidgets.QMessageBox.Cancel)
+                            msgBox.setDefaultButton(QtWidgets.QMessageBox.NoToAll)
+                            userChoice = msgBox.exec()
+                            if userChoice == QtWidgets.QMessageBox.YesToAll:
+                                overwriteAll = True
+                            elif userChoice == QtWidgets.QMessageBox.NoToAll:
+                                autoIncrementAll = True
+                                filePath = getIncrementedPath(filePath)
+                            elif userChoice == QtWidgets.QMessageBox.No:
+                                filePath = getIncrementedPath(filePath)
+                            elif userChoice == QtWidgets.QMessageBox.Cancel:
+                                FreeCAD.Console.PrintMessage("Batch capture cancelled by user.\n")
+                                break
+
+                    # --- Spreadsheet branch ---
+                    isSpreadsheet = False
+                    actualSheet = targetObj
+                    while hasattr(actualSheet, "LinkedObject") and actualSheet.LinkedObject is not None:
+                        actualSheet = actualSheet.LinkedObject
+                    if actualSheet and "Spreadsheet" in actualSheet.TypeId:
+                        isSpreadsheet = True
+
+                    if isSpreadsheet:
+                        try:
+                            mainWindow = FreeCADGui.getMainWindow()
+                            ok = captureSpreadsheet(actualSheet, filePath, mainWindow, mdiArea)
+                            if ok:
+                                FreeCAD.Console.PrintMessage(f"Saved Spreadsheet Image: {filePath}\n")
+                            else:
+                                FreeCAD.Console.PrintError(f"Could not capture spreadsheet {targetObj.Label}\n")
+                        except Exception as sheetError:
+                            FreeCAD.Console.PrintError(f"Could not capture spreadsheet {targetObj.Label}: {str(sheetError)}\n")
+                        continue
+
+                    # --- 3D body/part/assembly branch ---
+                    #
+                    # KEY DESIGN: targetObj may live in a sub-document (e.g. "outer bin")
+                    # that is different from activeDoc (e.g. "assembly").
+                    # We must:
+                    #   1. Apply visibility changes in objDoc (the object's own document).
+                    #   2. Force-show the target even if it was hidden by default.
+                    #   3. Call activateThreeDView with objDoc so the correct 3D window
+                    #      is brought to front AND FreeCAD.setActiveDocument is called.
+                    #   4. Read the view via FreeCADGui.ActiveDocument.ActiveView, which
+                    #      is now guaranteed to point at objDoc's view.
+                    #
+                    objDoc = targetObj.Document
+
+                    isAssemblyContainer = "Assembly" in targetObj.TypeId
+
+                    # Reset visibility in objDoc: show only what belongs to this capture
+                    for sceneObj in objDoc.Objects:
+                        if hasattr(sceneObj, "ViewObject") and sceneObj.ViewObject:
+                            if isAssemblyContainer:
+                                # For assemblies: show all parts/bodies, hide everything else
+                                if sceneObj in partsAndBodies:
+                                    sceneObj.ViewObject.Visibility = True
+                            else:
+                                if sceneObj in partsAndBodies:
+                                    isSceneContainer = "Assembly" in sceneObj.TypeId
+                                    if isSceneContainer:
+                                        # Keep parent assembly containers visible (they hold the scene)
+                                        sceneObj.ViewObject.Visibility = True
+                                    else:
+                                        # Show only the target; hide all sibling bodies/parts
+                                        sceneObj.ViewObject.Visibility = (sceneObj == targetObj)
+                                else:
+                                    sceneObj.ViewObject.Visibility = False
+
+                    # Force the target visible together with its container chain.
+                    # A body hidden by default, or nested inside a hidden Part/Link,
+                    # would otherwise render as a blank image.
+                    forceShowWithAncestors(targetObj)
+
+                    if hideAssemblyJoints:
+                        for clutterObj in objDoc.Objects:
+                            if hasattr(clutterObj, "ViewObject") and clutterObj.ViewObject:
+                                isClutter = ("Joint" in clutterObj.TypeId or
+                                             "Datum" in clutterObj.TypeId or
+                                             "CoordinateSystem" in clutterObj.TypeId)
+                                if isClutter:
+                                    clutterObj.ViewObject.Visibility = False
+
+                    # Flush visibility changes before switching the active view
+                    FreeCADGui.updateGui()
+                    QtWidgets.QApplication.processEvents()
+                    time.sleep(0.1)
+                    FreeCADGui.updateGui()
+
+                    # Switch to the correct document's 3D view, then fetch the view
+                    # directly from THAT gui document (not the global ActiveDocument,
+                    # which is unreliable when the target lives in a sub-document).
+                    activateThreeDView(mdiArea, objDoc)
+                    activeView = getViewForDoc(objDoc, mdiArea)
+                    if not activeView:
+                        FreeCAD.Console.PrintError(f"No 3D view found for {objDoc.Label}, skipping {targetObj.Label}\n")
+                        continue
+
+                    takeScreenshot(activeView, filePath, fitAll, isTransp, targetObj)
+                    FreeCAD.Console.PrintMessage(f"Saved Image: {filePath}\n")
+
+            finally:
+                restoreVisibilitySnapshot(visibilityState)
+                FreeCADGui.Selection.clearSelection()
+                FreeCADGui.getMainWindow().statusBar().clearMessage()
+                if mdiArea and originalActiveSubWindow:
+                    activateSubWindow(mdiArea, originalActiveSubWindow)
+                # Switch back to the originally active document
+                try:
+                    FreeCAD.setActiveDocument(activeDoc.Name)
+                    restoredView = FreeCADGui.ActiveDocument.ActiveView
+                    if restoredView:
+                        restoredView.fitAll()
+                except Exception:
+                    pass
+                FreeCADGui.updateGui()
+
+    except Exception as runtimeError:
+        FreeCAD.Console.PrintError(f"Critical failure during capture: {str(runtimeError)}\n")
+        QtWidgets.QMessageBox.critical(None, "Capture Error", f"An error occurred:\n{str(runtimeError)}")
+
+runImageWizard()
+

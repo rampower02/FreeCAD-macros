@@ -1,0 +1,323 @@
+import FreeCAD
+import FreeCADGui
+import ImportGui
+import Mesh
+import os
+import subprocess
+import time
+
+# Handle PySide compatibility across different FreeCAD versions
+try:
+    from PySide6 import QtWidgets, QtCore
+except ImportError:
+    from PySide2 import QtWidgets, QtCore
+
+# ==========================================
+# USER CONFIGURATION: EXPORT SETTINGS
+# ==========================================
+# Enable this to launch a secondary slicer simultaneously
+enableSecondSlicer = True 
+
+# Choose which file formats to export automatically.
+# Comment out (#) the ones you do not need.
+activeExports = [
+    "STEP",
+    "STL",
+    # "3MF",   # Modern 3D mesh format
+    # "OBJ",   # Common mesh format
+    # "IGES",  # Legacy surface CAD format
+    # "DXF",   # 2D/3D format for Laser Cutting and CNC
+    # "BREP",  # OpenCASCADE native format
+    # "GLTF",  # Modern web/rendering format
+]
+
+# Core subfolder names mapping
+folderStep = "STEP files"
+folderStl = "STL file"
+folder3mf = "3mf"
+bypassParentFolder = "FreeCAD models"
+
+# The slicer receives only one exported file per selected object, even if the macro exports several formats.
+# STL is preferred because it is the most broadly reliable slicer input; 3MF is used next
+# when enabled, and STEP is used only as a fallback.
+slicerFormatPriority = ["STL", "3MF", "STEP", "OBJ"]
+
+# Internal Format Routing (Do not edit unless adding new format types)
+formatRouting = {
+    "STEP": {"dir": folderStep, "ext": ".step", "engine": "ImportGui"},
+    "STL":  {"dir": folderStl,  "ext": ".stl",  "engine": "Mesh"},
+    "3MF":  {"dir": folder3mf,  "ext": ".3mf",  "engine": "ImportGui"},
+    "IGES": {"dir": "IGES files","ext": ".iges", "engine": "ImportGui"},
+    "DXF":  {"dir": "DXF files", "ext": ".dxf",  "engine": "ImportGui"},
+    "BREP": {"dir": "BREP files","ext": ".brep", "engine": "ImportGui"},
+    "GLTF": {"dir": "GLTF files","ext": ".gltf", "engine": "ImportGui"},
+    "OBJ":  {"dir": "OBJ files", "ext": ".obj",  "engine": "Mesh"}
+}
+
+# ==========================================
+# MACRO LOGIC (Do not edit below this line)
+# ==========================================
+
+def getPreferences():
+    param = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Macros/SmartExporter")
+    slicerPath = param.GetString("slicerPath", "")
+    slicerPathTwo = param.GetString("slicerPathTwo", "")
+    launchSlicer = param.GetBool("launchSlicer", True)
+    return slicerPath, slicerPathTwo, launchSlicer
+
+def savePreferences(slicerPath, slicerPathTwo, launchSlicer):
+    param = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Macros/SmartExporter")
+    param.SetString("slicerPath", slicerPath)
+    param.SetString("slicerPathTwo", slicerPathTwo)
+    param.SetBool("launchSlicer", launchSlicer)
+
+def sanitizeFileName(nameStr):
+    cleanName = "".join("_" if char in '\\/*?:"<>|' else char for char in nameStr)
+    return cleanName.strip() or "Unnamed"
+
+def getSlicerFiles(exportedFilesByObject):
+    slicerFiles = []
+    for objectExports in exportedFilesByObject:
+        for fmt in slicerFormatPriority:
+            if fmt in objectExports:
+                slicerFiles.append(objectExports[fmt])
+                break
+    return slicerFiles
+
+class ExportWizardDialog(QtWidgets.QDialog):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Export wizard")
+        self.setModal(True)
+        self.resize(550, 250)
+        
+        mainLayout = QtWidgets.QVBoxLayout(self)
+        
+        self.slicerPath, self.slicerPathTwo, self.launchSlicer = getPreferences()
+        
+        # --- PATH CONFIGURATION BLOCK ---
+        # Slicer 1 UI
+        displayText = f"Slicer 1: {self.slicerPath}" if self.slicerPath else "Slicer 1: Not set"
+        self.pathLabel = QtWidgets.QLabel(displayText)
+        self.pathLabel.setWordWrap(True)
+        mainLayout.addWidget(self.pathLabel)
+    
+        if self.slicerPath:
+            self.changePathCheckbox = QtWidgets.QCheckBox("Change Slicer 1 Executable Path")
+        else:
+            self.changePathCheckbox = QtWidgets.QCheckBox("Set Slicer 1 Executable Path (Required for auto-launch)")
+            self.changePathCheckbox.setChecked(True)
+            self.changePathCheckbox.setEnabled(False)
+        mainLayout.addWidget(self.changePathCheckbox)
+        
+        # Slicer 2 UI (Conditional)
+        if enableSecondSlicer:
+            line = QtWidgets.QFrame()
+            line.setFrameShape(QtWidgets.QFrame.HLine)
+            line.setFrameShadow(QtWidgets.QFrame.Sunken)
+            mainLayout.addWidget(line)
+            
+            displayTextTwo = f"Slicer 2: {self.slicerPathTwo}" if self.slicerPathTwo else "Slicer 2: Not set"
+            self.pathLabelTwo = QtWidgets.QLabel(displayTextTwo)
+            self.pathLabelTwo.setWordWrap(True)
+            mainLayout.addWidget(self.pathLabelTwo)
+            
+            if self.slicerPathTwo:
+                self.changePathTwoCheckbox = QtWidgets.QCheckBox("Change Slicer 2 Executable Path")
+            else:
+                self.changePathTwoCheckbox = QtWidgets.QCheckBox("Set Slicer 2 Executable Path (Required for dual launch)")
+                self.changePathTwoCheckbox.setChecked(True)
+                self.changePathTwoCheckbox.setEnabled(False)
+            mainLayout.addWidget(self.changePathTwoCheckbox)
+        
+        # --- LAUNCH SETTINGS BLOCK ---
+        mainLayout.addSpacing(15)
+        
+        self.launchCheckbox = QtWidgets.QCheckBox("Launch Slicer(s) after export")
+        self.launchCheckbox.setChecked(self.launchSlicer)
+        mainLayout.addWidget(self.launchCheckbox)
+
+        self.launchCheckbox.toggled.connect(self.onLaunchToggled)
+        
+        # --- BUTTONS BLOCK ---
+        mainLayout.addSpacing(10)
+        btnLayout = QtWidgets.QHBoxLayout()
+        self.btnExport = QtWidgets.QPushButton("Export")
+        self.btnCancel = QtWidgets.QPushButton("Cancel")
+        btnLayout.addWidget(self.btnExport)
+        btnLayout.addWidget(self.btnCancel)
+        mainLayout.addLayout(btnLayout)
+        
+        self.btnExport.clicked.connect(self.onExport)
+        self.btnCancel.clicked.connect(self.reject)
+
+    def onLaunchToggled(self, state):
+        if not self.slicerPath:
+            self.changePathCheckbox.setEnabled(state)
+            self.changePathCheckbox.setChecked(state)
+        if enableSecondSlicer and not self.slicerPathTwo:
+            self.changePathTwoCheckbox.setEnabled(state)
+            self.changePathTwoCheckbox.setChecked(state)
+
+    def onExport(self):
+        launchRequested = self.launchCheckbox.isChecked()
+        currentPath = self.slicerPath
+        currentPathTwo = self.slicerPathTwo
+
+        # Slicer 1 Path Handling
+        if self.changePathCheckbox.isChecked() and launchRequested:
+            selectedFile, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select Slicer 1 Executable", "", "Executables (*.exe *.AppImage *.app);;All Files (*)")
+            if not selectedFile:
+                return
+            currentPath = os.path.normpath(selectedFile)
+            
+            if not self.slicerPath:
+                self.changePathCheckbox.setEnabled(True)
+                self.changePathCheckbox.setText("Change Slicer 1 Executable Path")
+            
+            self.slicerPath = currentPath
+            self.pathLabel.setText(f"Slicer 1: {self.slicerPath}")
+            self.changePathCheckbox.setChecked(False)
+
+        # Slicer 2 Path Handling
+        if enableSecondSlicer and self.changePathTwoCheckbox.isChecked() and launchRequested:
+            selectedFileTwo, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select Slicer 2 Executable", "", "Executables (*.exe *.AppImage *.app);;All Files (*)")
+            if not selectedFileTwo:
+                return
+            currentPathTwo = os.path.normpath(selectedFileTwo)
+            
+            if not self.slicerPathTwo:
+                self.changePathTwoCheckbox.setEnabled(True)
+                self.changePathTwoCheckbox.setText("Change Slicer 2 Executable Path")
+            
+            self.slicerPathTwo = currentPathTwo
+            self.pathLabelTwo.setText(f"Slicer 2: {self.slicerPathTwo}")
+            self.changePathTwoCheckbox.setChecked(False)
+
+        # Validation (Persistent Dialog logic)
+        if launchRequested:
+            if not os.path.exists(currentPath):
+                QtWidgets.QMessageBox.warning(self, "Missing Slicer 1", "The specified Slicer 1 path is invalid or missing.\nPlease set a valid path or uncheck 'Launch Slicer(s)'.")
+                return
+                
+            if enableSecondSlicer and not os.path.exists(currentPathTwo):
+                QtWidgets.QMessageBox.warning(self, "Missing Slicer 2", "The specified Slicer 2 path is invalid or missing.\nPlease set a valid path or uncheck 'Launch Slicer(s)'.")
+                return
+
+        self.finalSlicerPath = currentPath
+        self.finalSlicerPathTwo = currentPathTwo
+        self.finalLaunchState = launchRequested
+        
+        savePreferences(self.finalSlicerPath, self.finalSlicerPathTwo, self.finalLaunchState)
+        self.accept()
+
+def exportObjects():
+    selection = FreeCADGui.Selection.getSelection()
+    if not selection:
+        QtWidgets.QMessageBox.warning(None, "No Selection", "Please select one or more objects in the Tree View to export.")
+        return
+
+    doc = FreeCAD.ActiveDocument
+    if not doc or not doc.FileName:
+        QtWidgets.QMessageBox.critical(None, "Unsaved Document", "The current document has not been saved yet.\nPlease save the document first so the exporter knows where to place the files.")
+        return
+
+    # Auto-save the document before proceeding
+    try:
+        doc.save()
+        FreeCAD.Console.PrintMessage("Document auto-saved successfully before export.\n")
+    except Exception as e:
+        QtWidgets.QMessageBox.warning(None, "Save Failed", f"Could not auto-save the document: {str(e)}")
+        return
+
+    docDir = os.path.dirname(doc.FileName)
+    if os.path.basename(docDir) == bypassParentFolder:
+        projectRoot = os.path.dirname(docDir)
+    else:
+        projectRoot = docDir 
+
+    dialog = ExportWizardDialog()
+    if dialog.exec_() != QtWidgets.QDialog.Accepted:
+        return 
+
+    exportedFiles = []
+    exportedFilesByObject = []
+    overwriteAll = False
+    skipAll = False
+
+    try:
+        for obj in selection:
+            safeName = sanitizeFileName(obj.Label).replace(" ", "_")
+            objectExports = {}
+            
+            for fmt in activeExports:
+                if fmt not in formatRouting:
+                    continue
+                
+                route = formatRouting[fmt]
+                outDir = os.path.join(projectRoot, route["dir"])
+                os.makedirs(outDir, exist_ok=True)
+                outPath = os.path.join(outDir, f"{safeName}{route['ext']}")
+                
+                # File overwrite logic
+                if os.path.exists(outPath):
+                    if skipAll:
+                        continue
+                    
+                    if not overwriteAll:
+                        msg = QtWidgets.QMessageBox()
+                        msg.setWindowTitle("File Conflict")
+                        msg.setIcon(QtWidgets.QMessageBox.Question)
+                        msg.setText(f"The file '{os.path.basename(outPath)}' already exists.")
+                        msg.setInformativeText("Do you want to overwrite it?")
+                        
+                        msg.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.YesToAll | 
+                                               QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.NoToAll | 
+                                               QtWidgets.QMessageBox.Cancel)
+                        msg.setDefaultButton(QtWidgets.QMessageBox.No)
+                        
+                        ret = msg.exec_()
+                        
+                        if ret == QtWidgets.QMessageBox.YesToAll:
+                            overwriteAll = True
+                        elif ret == QtWidgets.QMessageBox.NoToAll:
+                            skipAll = True
+                            continue
+                        elif ret == QtWidgets.QMessageBox.No:
+                            continue
+                        elif ret == QtWidgets.QMessageBox.Cancel:
+                            FreeCAD.Console.PrintMessage("Export process cancelled by user.\n")
+                            return
+
+                # Execute Export based on required engine
+                exporter = ImportGui if route["engine"] == "ImportGui" else Mesh
+                exporter.export([obj], outPath)
+                exportedFiles.append(outPath)
+                objectExports[fmt] = outPath
+                FreeCAD.Console.PrintMessage(f"Exported [{fmt}]: {outPath}\n")
+
+            if objectExports:
+                exportedFilesByObject.append(objectExports)
+
+        # Launch Slicer(s)
+        if dialog.finalLaunchState and exportedFiles:
+            slicerFiles = getSlicerFiles(exportedFilesByObject)
+            
+            if slicerFiles:
+                if os.path.exists(dialog.finalSlicerPath):
+                    subprocess.Popen([dialog.finalSlicerPath] + slicerFiles)
+                    FreeCAD.Console.PrintMessage("Slicer 1 launched successfully.\n")
+                
+                if enableSecondSlicer and os.path.exists(dialog.finalSlicerPathTwo):
+                    time.sleep(2) # Prevent extreme CPU spikes that hang FreeCAD UI
+                    subprocess.Popen([dialog.finalSlicerPathTwo] + slicerFiles)
+                    FreeCAD.Console.PrintMessage("Slicer 2 launched successfully.\n")
+            else:
+                FreeCAD.Console.PrintError("No slicer-compatible exported files were available to launch.\n")
+
+    except Exception as e:
+        FreeCAD.Console.PrintError(f"Critical failure during export: {str(e)}\n")
+        QtWidgets.QMessageBox.critical(None, "Export Error", f"An error occurred during export:\n{str(e)}")
+
+# Execute the workflow
+exportObjects()
