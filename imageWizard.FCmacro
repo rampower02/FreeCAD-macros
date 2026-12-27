@@ -17,13 +17,14 @@ except ImportError:
 # USER CONFIGURATION
 # ====================
 # Shown in the window title, to be sure FreeCAD is running the latest file
-macroVersion = "2026.12.27c"
+macroVersion = "2026.12.27f"
 
 defaultFitAll = True
 defaultTransparentBg = False
 defaultMode = 2               # 0 = single shot, 1 = all the parts, hidden ones too, 2 = only the visible objects
 defaultCaptureScene = True    # Modes 1 and 2 also take one picture of all the visible objects together
-defaultHideNaviCube = True    # Leave the navigation (pose) cube out of the images
+defaultIncludeTree = False    # Add the model tree to that picture, or to the one of a single shot
+defaultShowNaviCube = False   # Show the navigation (pose) cube in the images
 defaultWriteName = False      # Write the name of the object in the image
 defaultImageSize = 3840       # Longest side of the images, in pixels: 1920, 3840 (4K) or 7680 (8K)
 hideAssemblyJoints = True     # Hides Joints, Datums, and CoordinateSystems for cleaner screenshots
@@ -265,21 +266,23 @@ def savePreferences(yawValue, pitchValue, rollValue, prefix="cam"):
 
 def getImagePreferences():
     param = FreeCAD.ParamGet(prefPath)
-    return (param.GetBool("hideNaviCube", defaultHideNaviCube), param.GetBool("writeName", defaultWriteName),
+    return (param.GetBool("showNaviCube", defaultShowNaviCube), param.GetBool("writeName", defaultWriteName),
             param.GetInt("imageSize", defaultImageSize))
 
 def getCaptureMode():
     param = FreeCAD.ParamGet(prefPath)
-    return min(max(param.GetInt("captureMode", defaultMode), 0), 2), param.GetBool("captureScene", defaultCaptureScene)
+    return (min(max(param.GetInt("captureMode", defaultMode), 0), 2), param.GetBool("captureScene", defaultCaptureScene),
+            param.GetBool("includeTree", defaultIncludeTree))
 
-def saveCaptureMode(mode, captureScene):
+def saveCaptureMode(mode, captureScene, includeTree):
     param = FreeCAD.ParamGet(prefPath)
     param.SetInt("captureMode", mode)
     param.SetBool("captureScene", captureScene)
+    param.SetBool("includeTree", includeTree)
 
-def saveImagePreferences(hideNaviCube, writeName, imageSize):
+def saveImagePreferences(showNaviCube, writeName, imageSize):
     param = FreeCAD.ParamGet(prefPath)
-    param.SetBool("hideNaviCube", hideNaviCube)
+    param.SetBool("showNaviCube", showNaviCube)
     param.SetBool("writeName", writeName)
     param.SetInt("imageSize", imageSize)
 
@@ -551,27 +554,37 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.chkScene.setChecked(getCaptureMode()[1])
         optLayout.addWidget(self.chkScene)
 
+        self.isSpreadsheetContext = isSpreadsheetContext
+        self.treeLayout = QtWidgets.QHBoxLayout()
+        self.chkTree = QtWidgets.QCheckBox("Include the model tree in that picture (as it is expanded now)")
+        self.chkTree.setChecked(getCaptureMode()[2])
+        self.treeLayout.addWidget(self.chkTree)
+        optLayout.addLayout(self.treeLayout)
+
         lineDivider = QtWidgets.QFrame()
         lineDivider.setFrameShape(QtWidgets.QFrame.HLine)
         lineDivider.setFrameShadow(QtWidgets.QFrame.Sunken)
         optLayout.addWidget(lineDivider)
         
+        showNaviCube, writeName, imageSize = getImagePreferences()
         self.chkFit = QtWidgets.QCheckBox("Zoom on the object (Auto 'Fit All')")
         self.chkFit.setChecked(defaultFitAll)
-        optLayout.addWidget(self.chkFit)
-        
-        self.chkTransp = QtWidgets.QCheckBox("Transparent Background")
+        self.chkTransp = QtWidgets.QCheckBox("Transparent background")
         self.chkTransp.setChecked(defaultTransparentBg)
-        optLayout.addWidget(self.chkTransp)
-        
-        hideNaviCube, writeName, imageSize = getImagePreferences()
-        self.chkHideCube = QtWidgets.QCheckBox("Hide the pose cube (top right corner)")
-        self.chkHideCube.setChecked(hideNaviCube)
-        optLayout.addWidget(self.chkHideCube)
-
-        self.chkName = QtWidgets.QCheckBox("Write the name of the object in the image")
+        self.chkCube = QtWidgets.QCheckBox("Show the pose cube (top right corner)")
+        self.chkCube.setChecked(showNaviCube)
+        self.chkName = QtWidgets.QCheckBox("Write the name of the object")
         self.chkName.setChecked(writeName)
-        optLayout.addWidget(self.chkName)
+
+        gridLayout = QtWidgets.QGridLayout()
+        gridLayout.setHorizontalSpacing(24)
+        gridLayout.addWidget(self.chkFit, 0, 0)
+        gridLayout.addWidget(self.chkTransp, 0, 1)
+        gridLayout.addWidget(self.chkCube, 1, 0)
+        gridLayout.addWidget(self.chkName, 1, 1)
+        gridLayout.setColumnStretch(0, 1)
+        gridLayout.setColumnStretch(1, 1)
+        optLayout.addLayout(gridLayout)
 
         sizeLayout = QtWidgets.QHBoxLayout()
         sizeLayout.addWidget(QtWidgets.QLabel("Image size (longest side):"))
@@ -586,7 +599,7 @@ class ImageWizardDialog(QtWidgets.QDialog):
         mainLayout.addWidget(optGroup)
 
         self.comboMode.currentIndexChanged.connect(self.updateUIStates)
-        self.updateUIStates() 
+        self.chkScene.toggled.connect(self.updateUIStates)
 
         # --- 3. DESTINATION ---
         self.folderBox = ProjectFolderBox(doc, [folderImages])
@@ -604,14 +617,29 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.btnRun.clicked.connect(self.accept)
         self.btnCancel.clicked.connect(self.reject)
         
-        # Wrapped texts make Qt underestimate the height: ask for the one that really fits
-        width = max(500, mainLayout.totalSizeHint().width())
-        self.setMinimumSize(width, max(mainLayout.totalHeightForWidth(width), mainLayout.totalSizeHint().height()))
+        self.updateUIStates()
 
-    def updateUIStates(self):
+    def fitHeight(self):
+        # Wrapped texts make Qt underestimate the height: ask for the one that really fits
+        layout = self.layout()
+        # The groups first: the window does not know yet that something in them was shown or hidden
+        for group in self.findChildren(QtWidgets.QGroupBox):
+            group.layout().activate()
+        layout.activate()
+        width = max(500, layout.totalSizeHint().width())
+        height = max(layout.totalHeightForWidth(width), layout.totalSizeHint().height())
+        self.setMinimumSize(width, height)
+        self.resize(max(width, self.width()), height)
+
+    def updateUIStates(self, *_):
         isBatch = self.comboMode.currentIndex() != 0
         self.lineFileName.setEnabled(not isBatch)
-        self.chkScene.setEnabled(isBatch)
+        self.chkScene.setVisible(isBatch)
+        # In a single shot the tree goes in the only picture, otherwise in the one of all the objects together
+        self.chkTree.setText(f"Include the model tree in {'that' if isBatch else 'the'} picture (as it is expanded now)")
+        self.chkTree.setVisible(self.chkScene.isChecked() if isBatch else not self.isSpreadsheetContext)
+        self.treeLayout.setContentsMargins(24 if isBatch else 0, 0, 0, 0)
+        self.fitHeight()
 
     def readCamera(self):
         try:
@@ -816,7 +844,7 @@ def takeScreenshot(activeView, filePath, options, name):
         factor = options["imageSize"] / max(viewWidth, viewHeight)
         width, height = round(viewWidth * factor), round(viewHeight * factor)
 
-    if not options["hideCube"]:
+    if options["showCube"]:
         if crop:
             # Cropping would cut the cube away
             crop = None
@@ -918,6 +946,111 @@ class AppearanceKeeper:
                     except Exception as error:
                         FreeCAD.Console.PrintWarning(f"Could not restore {name}: {error}\n")
         self.saved = []
+
+# ------------------------------------------
+# MODEL TREE
+# ------------------------------------------
+def getTreeRows(doc):
+    """
+    The rows of the model tree of doc, as they are expanded now in FreeCAD:
+    [(depth, text, icon, isHidden)]
+    """
+    # The document being captured comes first, because labels can be repeated in other documents
+    objects = {}
+    for openDoc in [doc] + list(FreeCAD.listDocuments().values()):
+        for obj in openDoc.Objects:
+            objects.setdefault(obj.Label, obj)
+
+    rows = []
+    def addRow(depth, text, icon):
+        obj = objects.get(text) if depth > 0 else None
+        viewObject = obj.ViewObject if obj else None
+        if viewObject:
+            icon = viewObject.Icon # Larger than the one of the tree, and without the eye
+        rows.append((depth, text, icon, bool(viewObject) and not viewObject.Visibility))
+
+    def addItem(item, depth):
+        if item.isHidden():
+            return
+        addRow(depth, item.text(0), item.icon(0))
+        # A closed document would give a tree with only its title
+        if item.isExpanded() or depth == 0:
+            for index in range(item.childCount()):
+                addItem(item.child(index), depth + 1)
+
+    for tree in FreeCADGui.getMainWindow().findChildren(QtWidgets.QTreeWidget):
+        if tree.metaObject().className() != "Gui::TreeWidget":
+            continue
+        for index in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(index)
+            if item.text(0) == doc.Label and item.childCount() > 0:
+                addItem(item, 0)
+                return rows
+
+    # The tree panel was not found: list at least the first level
+    addRow(0, doc.Label, QtGui.QIcon())
+    nested = getIngredientNames(doc)
+    for obj in doc.Objects:
+        if isContainer(obj):
+            nested.update(child.Name for child in getContainerChildren(obj))
+    for obj in doc.Objects:
+        if obj.Name not in nested and obj.TypeId not in ("App::Origin", "App::Line", "App::Plane", "App::Point"):
+            addRow(1, obj.Label, QtGui.QIcon())
+    return rows
+
+def addTreePanel(filePath, rows):
+    """Add the model tree on the left of a picture. The picture itself keeps its size."""
+    picture = loadImage(filePath)
+    height = picture.height()
+    # Large rows for a short tree, small but readable ones for a long tree, then more columns
+    rowHeight = max(min(height * 0.94 / len(rows), height / 28), height / 80, 14)
+    margin = rowHeight * 0.8
+    rowsPerColumn = max(1, int((height - 2 * margin) / rowHeight))
+    columns = [rows[start:start + rowsPerColumn] for start in range(0, len(rows), rowsPerColumn)]
+
+    font = QtGui.QFont(QtWidgets.QApplication.font())
+    font.setPixelSize(max(8, int(rowHeight * 0.6)))
+    metrics = QtGui.QFontMetricsF(font)
+    boldFont = QtGui.QFont(font)
+    boldFont.setBold(True)
+    boldMetrics = QtGui.QFontMetricsF(boldFont) # The title of the document is bold
+    indent, iconSize, maximumText = rowHeight * 0.8, rowHeight * 0.8, rowHeight * 14
+    def getWidth(row):
+        return row[0] * indent + iconSize * 1.3 + min((metrics if row[0] else boldMetrics).horizontalAdvance(row[1]) + 2, maximumText)
+    columnWidths = [max(getWidth(row) for row in column) + margin for column in columns]
+    panelWidth = int(sum(columnWidths) + margin)
+
+    result = QtGui.QImage(panelWidth + picture.width(), height, QtGui.QImage.Format_ARGB32_Premultiplied)
+    if result.isNull():
+        raise RuntimeError("the picture with the model tree is too large")
+    result.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(result)
+    try:
+        painter.setRenderHints(QtGui.QPainter.Antialiasing | QtGui.QPainter.TextAntialiasing | QtGui.QPainter.SmoothPixmapTransform)
+        painter.drawImage(panelWidth, 0, picture)
+        painter.fillRect(0, 0, panelWidth, height, QtGui.QColor("white"))
+        painter.fillRect(QtCore.QRectF(panelWidth - rowHeight / 20, 0, rowHeight / 20, height), QtGui.QColor("#c8c8c8"))
+        left = margin
+        for column, columnWidth in zip(columns, columnWidths):
+            for index, (depth, text, icon, isHidden) in enumerate(column):
+                x, y = left + depth * indent, margin + index * rowHeight
+                pixmap = icon.pixmap(64, 64)
+                if not pixmap.isNull():
+                    size = QtCore.QSizeF(pixmap.size()).scaled(iconSize, iconSize, QtCore.Qt.KeepAspectRatio)
+                    painter.setOpacity(0.4 if isHidden else 1.0)
+                    painter.drawPixmap(QtCore.QRectF(x + (iconSize - size.width()) / 2, y + (rowHeight - size.height()) / 2, size.width(), size.height()),
+                                       pixmap, QtCore.QRectF(pixmap.rect()))
+                    painter.setOpacity(1.0)
+                painter.setFont(font if depth else boldFont)
+                painter.setPen(QtGui.QColor("#9a9a9a" if isHidden else "black"))
+                textRect = QtCore.QRectF(x + iconSize * 1.3, y, left + columnWidth - margin * 0.2 - x - iconSize * 1.3, rowHeight)
+                painter.drawText(textRect, int(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter | QtCore.Qt.TextSingleLine),
+                                 (metrics if depth else boldMetrics).elidedText(text, QtCore.Qt.ElideRight, textRect.width()))
+            left += columnWidth
+    finally:
+        painter.end()
+    if not result.save(filePath, "PNG"):
+        raise RuntimeError("the picture could not be written")
 
 # ------------------------------------------
 # SPREADSHEETS
@@ -1337,10 +1470,11 @@ def runImageWizard():
 
     savePreferences(wizardDialog.spinYaw.value(), wizardDialog.spinPitch.value(), wizardDialog.spinRoll.value(), "last")
     saveProjectRoot(activeDoc, wizardDialog.folderBox.root)
-    saveImagePreferences(wizardDialog.chkHideCube.isChecked(), wizardDialog.chkName.isChecked(), wizardDialog.comboSize.currentData())
+    saveImagePreferences(wizardDialog.chkCube.isChecked(), wizardDialog.chkName.isChecked(), wizardDialog.comboSize.currentData())
 
     if not isSpreadsheetContext:
-        saveCaptureMode(wizardDialog.comboMode.currentIndex(), wizardDialog.chkScene.isChecked())
+        saveCaptureMode(wizardDialog.comboMode.currentIndex(), wizardDialog.chkScene.isChecked(),
+                        wizardDialog.chkTree.isChecked())
 
     try:
         plan = planCaptures(wizardDialog, activeDoc, launchedFromSheet if isSpreadsheetContext else None)
@@ -1410,11 +1544,16 @@ def planCaptures(wizardDialog, activeDoc, launchedFromSheet):
     return result
 
 def captureTarget(targetObj, label, filePath, activeDoc, mdiArea, options):
+    # Read now, before anything is hidden
+    treeRows = getTreeRows(activeDoc) if options["includeTree"] and (targetObj is None or options["singleShot"]) else None
+
     sheet = targetObj
     while sheet is not None and getattr(sheet, "LinkedObject", None) is not None:
         sheet = sheet.LinkedObject
     if sheet is not None and "Spreadsheet" in sheet.TypeId:
         captureSpreadsheet(sheet, filePath, label if options["writeName"] else None)
+        if treeRows:
+            addTreePanel(filePath, treeRows)
         return
 
     appearance = AppearanceKeeper()
@@ -1441,6 +1580,8 @@ def captureTarget(targetObj, label, filePath, activeDoc, mdiArea, options):
         if not activeView or not hasattr(activeView, "saveImage"):
             raise RuntimeError("the document has no 3D view open")
         takeScreenshot(activeView, filePath, options, label)
+        if treeRows:
+            addTreePanel(filePath, treeRows)
     finally:
         appearance.restore()
         # The next picture has to start from what the user sees, not from this one
@@ -1454,7 +1595,9 @@ def captureAll(plan, wizardDialog, activeDoc, isSpreadsheetContext):
         "onlyVisible": wizardDialog.comboMode.currentIndex() == 2,
         "fitAll": wizardDialog.chkFit.isChecked(),
         "transparent": wizardDialog.chkTransp.isChecked(),
-        "hideCube": wizardDialog.chkHideCube.isChecked(),
+        "showCube": wizardDialog.chkCube.isChecked(),
+        "includeTree": wizardDialog.chkTree.isChecked() and not isSpreadsheetContext,
+        "singleShot": wizardDialog.comboMode.currentIndex() == 0,
         "writeName": wizardDialog.chkName.isChecked(),
         "imageSize": wizardDialog.comboSize.currentData(),
     }
