@@ -17,13 +17,13 @@ except ImportError:
 # USER CONFIGURATION
 # ====================
 # Shown in the window title, to be sure FreeCAD is running the latest file
-macroVersion = "2026.12.27d"
+macroVersion = "2026.12.27f"
 
 defaultFitAll = True
 defaultTransparentBg = False
 defaultMode = 2               # 0 = single shot, 1 = all the parts, hidden ones too, 2 = only the visible objects
 defaultCaptureScene = True    # Modes 1 and 2 also take one picture of all the visible objects together
-defaultIncludeTree = False    # Add the model tree to that picture
+defaultIncludeTree = False    # Add the model tree to that picture, or to the one of a single shot
 defaultShowNaviCube = False   # Show the navigation (pose) cube in the images
 defaultWriteName = False      # Write the name of the object in the image
 defaultImageSize = 3840       # Longest side of the images, in pixels: 1920, 3840 (4K) or 7680 (8K)
@@ -554,12 +554,12 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.chkScene.setChecked(getCaptureMode()[1])
         optLayout.addWidget(self.chkScene)
 
-        treeLayout = QtWidgets.QHBoxLayout()
-        treeLayout.setContentsMargins(24, 0, 0, 0)
-        self.chkTree = QtWidgets.QCheckBox("Include the model tree in it (as it is expanded now)")
+        self.isSpreadsheetContext = isSpreadsheetContext
+        self.treeLayout = QtWidgets.QHBoxLayout()
+        self.chkTree = QtWidgets.QCheckBox("Include the model tree in that picture (as it is expanded now)")
         self.chkTree.setChecked(getCaptureMode()[2])
-        treeLayout.addWidget(self.chkTree)
-        optLayout.addLayout(treeLayout)
+        self.treeLayout.addWidget(self.chkTree)
+        optLayout.addLayout(self.treeLayout)
 
         lineDivider = QtWidgets.QFrame()
         lineDivider.setFrameShape(QtWidgets.QFrame.HLine)
@@ -634,8 +634,11 @@ class ImageWizardDialog(QtWidgets.QDialog):
     def updateUIStates(self, *_):
         isBatch = self.comboMode.currentIndex() != 0
         self.lineFileName.setEnabled(not isBatch)
-        self.chkScene.setEnabled(isBatch)
-        self.chkTree.setVisible(isBatch and self.chkScene.isChecked())
+        self.chkScene.setVisible(isBatch)
+        # In a single shot the tree goes in the only picture, otherwise in the one of all the objects together
+        self.chkTree.setText(f"Include the model tree in {'that' if isBatch else 'the'} picture (as it is expanded now)")
+        self.chkTree.setVisible(self.chkScene.isChecked() if isBatch else not self.isSpreadsheetContext)
+        self.treeLayout.setContentsMargins(24 if isBatch else 0, 0, 0, 0)
         self.fitHeight()
 
     def readCamera(self):
@@ -1541,11 +1544,16 @@ def planCaptures(wizardDialog, activeDoc, launchedFromSheet):
     return result
 
 def captureTarget(targetObj, label, filePath, activeDoc, mdiArea, options):
+    # Read now, before anything is hidden
+    treeRows = getTreeRows(activeDoc) if options["includeTree"] and (targetObj is None or options["singleShot"]) else None
+
     sheet = targetObj
     while sheet is not None and getattr(sheet, "LinkedObject", None) is not None:
         sheet = sheet.LinkedObject
     if sheet is not None and "Spreadsheet" in sheet.TypeId:
         captureSpreadsheet(sheet, filePath, label if options["writeName"] else None)
+        if treeRows:
+            addTreePanel(filePath, treeRows)
         return
 
     appearance = AppearanceKeeper()
@@ -1554,10 +1562,7 @@ def captureTarget(targetObj, label, filePath, activeDoc, mdiArea, options):
         # Lines have a fixed width in pixels: make them thicker or they would vanish in a large image
         lineFactor = max(1.0, options["imageSize"] / 1800)
         # Only the looks are changed, and everything is put back afterwards
-        treeRows = None
         if targetObj is None:
-            if options["includeTree"]:
-                treeRows = getTreeRows(activeDoc) # Before anything is hidden
             hideClutter(activeDoc)
             for obj in activeDoc.Objects:
                 if obj.ViewObject and obj.ViewObject.Visibility:
@@ -1591,7 +1596,8 @@ def captureAll(plan, wizardDialog, activeDoc, isSpreadsheetContext):
         "fitAll": wizardDialog.chkFit.isChecked(),
         "transparent": wizardDialog.chkTransp.isChecked(),
         "showCube": wizardDialog.chkCube.isChecked(),
-        "includeTree": wizardDialog.comboMode.currentIndex() != 0 and wizardDialog.chkTree.isChecked(),
+        "includeTree": wizardDialog.chkTree.isChecked() and not isSpreadsheetContext,
+        "singleShot": wizardDialog.comboMode.currentIndex() == 0,
         "writeName": wizardDialog.chkName.isChecked(),
         "imageSize": wizardDialog.comboSize.currentData(),
     }
