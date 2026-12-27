@@ -22,10 +22,9 @@ except ImportError:
 # USER CONFIGURATION: EXPORT SETTINGS
 # ==========================================
 # Shown in the window title, to be sure FreeCAD is running the latest file
-macroVersion = "2026.12.27d"
+macroVersion = "2026.12.27e"
 
-# Choose which file formats to export automatically.
-# Comment out (#) the ones you do not need.
+# The formats ticked the first time the macro runs. After that the window remembers your choice.
 activeExports = [
     "STEP",
     "STL",
@@ -53,14 +52,14 @@ slicerFormatPriority = ["3MF", "STEP", "STL", "OBJ"]
 
 # Internal Format Routing (Do not edit unless adding new format types)
 formatRouting = {
-    "STEP": {"dir": folderStep, "ext": ".step", "engine": "ImportGui"},
-    "STL":  {"dir": folderStl,  "ext": ".stl",  "engine": "Mesh"},
-    "3MF":  {"dir": folder3mf,  "ext": ".3mf",  "engine": "Mesh"},
-    "IGES": {"dir": "IGES files","ext": ".iges", "engine": "ImportGui"},
-    "DXF":  {"dir": "DXF files", "ext": ".dxf",  "engine": "DXF"},
-    "BREP": {"dir": "BREP files","ext": ".brep", "engine": "Part"},
-    "GLTF": {"dir": "GLTF files","ext": ".gltf", "engine": "ImportGui"},
-    "OBJ":  {"dir": "OBJ files", "ext": ".obj",  "engine": "Mesh"}
+    "STEP": {"dir": folderStep, "ext": ".step", "engine": "ImportGui", "info": "Precise solids, to edit them in other CAD programs"},
+    "STL":  {"dir": folderStl, "ext": ".stl", "engine": "Mesh", "info": "Mesh for 3D printing"},
+    "3MF":  {"dir": folder3mf, "ext": ".3mf", "engine": "Mesh", "info": "Modern mesh for 3D printing, the best one for the slicers"},
+    "OBJ":  {"dir": "OBJ files", "ext": ".obj", "engine": "Mesh", "info": "Common mesh format"},
+    "IGES": {"dir": "IGES files", "ext": ".iges", "engine": "ImportGui", "info": "Older CAD format for surfaces"},
+    "DXF":  {"dir": "DXF files", "ext": ".dxf", "engine": "DXF", "info": "Lines for laser cutting and CNC"},
+    "BREP": {"dir": "BREP files", "ext": ".brep", "engine": "Part", "info": "Native format of the FreeCAD geometry"},
+    "GLTF": {"dir": "GLTF files", "ext": ".gltf", "engine": "ImportGui", "info": "For web pages and rendering"},
 }
 
 # ==========================================
@@ -292,6 +291,16 @@ def saveSlicerPreferences(values):
     param.SetString("slicerPathTwo", values["pathTwo"])
     param.SetBool("launchSlicerTwo", values["launchTwo"])
     param.SetBool("useSecondSlicer", values["useSecond"])
+
+def getFormatPreferences():
+    """The formats ticked the last time, or the ones of activeExports the first time."""
+    saved = FreeCAD.ParamGet(prefPath).GetString("formats", "default")
+    names = activeExports if saved == "default" else saved.split(",")
+    names = [str(name).strip().upper() for name in names]
+    return [fmt for fmt in formatRouting if fmt in names]
+
+def saveFormatPreferences(formats):
+    FreeCAD.ParamGet(prefPath).SetString("formats", ",".join(formats))
 
 def getScopePreferences():
     param = FreeCAD.ParamGet(prefPath)
@@ -564,15 +573,16 @@ class ExportWizardDialog(QtWidgets.QDialog):
 
         # --- WHAT TO EXPORT BLOCK ---
         self.buildScopeBlock(mainLayout)
-        self.folderBox = ProjectFolderBox(doc, [formatRouting[fmt]["dir"] for fmt in getActiveFormats()])
+        self.buildFormatBlock(mainLayout)
+        self.folderBox = ProjectFolderBox(doc, [formatRouting[fmt]["dir"] for fmt in self.getFormats()])
         mainLayout.addWidget(self.folderBox)
 
         # --- SLICER BLOCK ---
         slicerGroup = QtWidgets.QGroupBox("Slicers")
         slicerLayout = QtWidgets.QVBoxLayout(slicerGroup)
-        helpLabel = QtWidgets.QLabel(getSlicerHelp())
-        helpLabel.setWordWrap(True)
-        slicerLayout.addWidget(helpLabel)
+        self.helpLabel = QtWidgets.QLabel(getSlicerHelp())
+        self.helpLabel.setWordWrap(True)
+        slicerLayout.addWidget(self.helpLabel)
 
         slicers = getSlicerPreferences()
         self.slicerRow = SlicerRow("Slicer 1", slicers["path"], slicers["launch"])
@@ -581,9 +591,10 @@ class ExportWizardDialog(QtWidgets.QDialog):
         self.secondCheckbox.setChecked(slicers["useSecond"])
         slicerLayout.addWidget(self.secondCheckbox)
         self.slicerRowTwo = SlicerRow("Slicer 2", slicers["pathTwo"], slicers["launchTwo"])
-        self.slicerRowTwo.setVisible(slicers["useSecond"])
         slicerLayout.addWidget(self.slicerRowTwo)
-        self.secondCheckbox.toggled.connect(self.onSecondToggled)
+        self.secondCheckbox.toggled.connect(self.refreshSlicers)
+        self.slicerRow.pathEdit.textChanged.connect(self.refreshSlicers)
+        self.slicerRowTwo.pathEdit.textChanged.connect(self.refreshSlicers)
         mainLayout.addWidget(slicerGroup)
 
         # --- BUTTONS BLOCK ---
@@ -598,7 +609,7 @@ class ExportWizardDialog(QtWidgets.QDialog):
         self.btnExport.clicked.connect(self.onExport)
         self.btnCancel.clicked.connect(self.reject)
 
-        self.fitHeight()
+        self.refreshSlicers()
 
     def fitHeight(self):
         # Wrapped texts make Qt underestimate the height: ask for the one that really fits
@@ -608,13 +619,55 @@ class ExportWizardDialog(QtWidgets.QDialog):
             group.layout().activate()
         layout.activate()
         self.setMinimumWidth(560)
-        neededHeight = max(layout.totalHeightForWidth(560), layout.totalSizeHint().height())
+        neededHeight = max(layout.totalHeightForWidth(560), layout.totalMinimumSize().height())
         self.setMinimumHeight(neededHeight)
         self.resize(max(self.width(), 560), neededHeight)
 
-    def onSecondToggled(self, state):
-        self.slicerRowTwo.setVisible(state)
+    def getSlicerRows(self):
+        """The slicers in use: a hidden second slicer does not count, but its settings are kept."""
+        return [self.slicerRow] + ([self.slicerRowTwo] if self.secondCheckbox.isChecked() else [])
+
+    def refreshSlicers(self, *_):
+        self.slicerRowTwo.setVisible(self.secondCheckbox.isChecked())
+        # The instructions are long, and useless once the slicers are found
+        self.helpLabel.setVisible(any(row.findProblem() for row in self.getSlicerRows()))
         self.fitHeight()
+
+    def buildFormatBlock(self, mainLayout):
+        group = QtWidgets.QGroupBox("File formats")
+        layout = QtWidgets.QGridLayout(group)
+        ticked = getFormatPreferences()
+        self.formatBoxes = {}
+        for index, fmt in enumerate(formatRouting):
+            box = QtWidgets.QCheckBox(fmt)
+            box.setToolTip(formatRouting[fmt]["info"])
+            box.setChecked(fmt in ticked)
+            box.toggled.connect(self.onFormatToggled)
+            layout.addWidget(box, index // 4, index % 4)
+            self.formatBoxes[fmt] = box
+        mainLayout.addWidget(group)
+
+    def getFormats(self):
+        return [fmt for fmt, box in self.formatBoxes.items() if box.isChecked()]
+
+    def onFormatToggled(self, *_):
+        self.folderBox.folderNames = [formatRouting[fmt]["dir"] for fmt in self.getFormats()]
+        self.folderBox.refresh()
+        self.fitHeight()
+
+    def done(self, result):
+        # Every way of closing the window passes from here: the choices are remembered even without exporting
+        saveFormatPreferences(self.getFormats())
+        saveSlicerPreferences({
+            "path": self.slicerRow.getPath(), "launch": self.slicerRow.launchCheckbox.isChecked(),
+            "pathTwo": self.slicerRowTwo.getPath(), "launchTwo": self.slicerRowTwo.launchCheckbox.isChecked(),
+            "useSecond": self.secondCheckbox.isChecked(),
+        })
+        scope = self.scopeCombo.currentData()
+        if scope != "selected":
+            saveScopePreferences(scope == "visible", self.referencedCheckbox.isChecked())
+            saveUncheckedKeys(self.doc, self.unchecked)
+        super().done(result)
 
     def buildScopeBlock(self, mainLayout):
         self.unchecked = getUncheckedKeys(self.doc)
@@ -645,7 +698,9 @@ class ExportWizardDialog(QtWidgets.QDialog):
         layout.addWidget(self.referencedCheckbox)
 
         self.objectList = QtWidgets.QListWidget()
-        self.objectList.setMinimumHeight(160)
+        # As small as this to fit in low screens, but it takes all the room of a larger window
+        self.objectList.setMinimumHeight(130)
+        self.objectList.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Ignored)
         layout.addWidget(self.objectList)
 
         tickLayout = QtWidgets.QHBoxLayout()
@@ -709,10 +764,13 @@ class ExportWizardDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "Nothing To Export", "Please tick at least one object to export.")
             return
 
-        # A hidden second slicer is never launched, but its settings are kept
-        rows = [self.slicerRow] + ([self.slicerRowTwo] if self.secondCheckbox.isChecked() else [])
+        self.formats = self.getFormats()
+        if not self.formats:
+            QtWidgets.QMessageBox.warning(self, "No File Format", "Please tick at least one file format.")
+            return
+
         self.slicersToLaunch = []
-        for row in rows:
+        for row in self.getSlicerRows():
             if row.launchCheckbox.isChecked():
                 problem = row.findProblem()
                 if problem:
@@ -720,22 +778,13 @@ class ExportWizardDialog(QtWidgets.QDialog):
                     return
                 self.slicersToLaunch.append(row.getPath())
 
-        saveProjectRoot(self.doc, self.folderBox.root)
-        saveSlicerPreferences({
-            "path": self.slicerRow.getPath(), "launch": self.slicerRow.launchCheckbox.isChecked(),
-            "pathTwo": self.slicerRowTwo.getPath(), "launchTwo": self.slicerRowTwo.launchCheckbox.isChecked(),
-            "useSecond": self.secondCheckbox.isChecked(),
-        })
-        scope = self.scopeCombo.currentData()
-        if scope != "selected":
-            saveScopePreferences(scope == "visible", self.referencedCheckbox.isChecked())
-            saveUncheckedKeys(self.doc, self.unchecked)
-        self.accept()
+        if self.slicersToLaunch and not any(fmt in slicerFormatPriority for fmt in self.formats):
+            QtWidgets.QMessageBox.warning(self, "No File For The Slicer", "Slicers cannot open the formats you ticked.\n\n"
+                                          f"Please also tick one of these: {', '.join(slicerFormatPriority)}, or untick the slicers.")
+            return
 
-def getActiveFormats():
-    """The formats of activeExports, forgiving about upper and lower case. Unknown ones are ignored."""
-    formats = [str(fmt).strip().upper() for fmt in activeExports]
-    return [fmt for fmt in dict.fromkeys(formats) if fmt in formatRouting]
+        saveProjectRoot(self.doc, self.folderBox.root)
+        self.accept()
 
 def exportFile(obj, fmt, outPath):
     engine = formatRouting[fmt]["engine"]
@@ -780,13 +829,6 @@ def exportObjects():
         return
     if not checkDocumentFolder(doc):
         return
-    formats = getActiveFormats()
-    unknown = [fmt for fmt in activeExports if str(fmt).strip().upper() not in formatRouting]
-    if unknown or not formats:
-        QtWidgets.QMessageBox.critical(None, "Wrong Configuration", "Please check 'activeExports' at the top of the macro.\n"
-                                       + (f"Unknown formats: {', '.join(map(str, unknown))}\n" if unknown else "")
-                                       + f"Available formats: {', '.join(formatRouting)}")
-        return
 
     selectedEntries, ignoredLabels = collectSelected(FreeCADGui.Selection.getSelection())
     entries = collectExportables(doc)
@@ -801,6 +843,7 @@ def exportObjects():
     # Decide every file name, and ask about the existing ones, before touching anything
     projectRoot = dialog.folderBox.root
     chosen = dialog.entriesToExport
+    formats = dialog.formats
     outDirs = {fmt: getOutputFolder(projectRoot, formatRouting[fmt]["dir"]) for fmt in formats}
     plan = [(entry, {fmt: os.path.join(outDirs[fmt], safeName + formatRouting[fmt]["ext"]) for fmt in formats})
             for entry, safeName in zip(chosen, assignFileNames(chosen, doc))]
