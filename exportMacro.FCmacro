@@ -1,9 +1,15 @@
 import FreeCAD
 import FreeCADGui
 import ImportGui
+import Import
 import Mesh
+import Part
+import json
 import os
+import re
 import subprocess
+import sys
+import tempfile
 import time
 
 # Handle PySide compatibility across different FreeCAD versions
@@ -15,15 +21,15 @@ except ImportError:
 # ==========================================
 # USER CONFIGURATION: EXPORT SETTINGS
 # ==========================================
-# Enable this to launch a secondary slicer simultaneously
-enableSecondSlicer = True 
+# Shown in the window title, to be sure FreeCAD is running the latest file
+macroVersion = "2026.12.27c"
 
 # Choose which file formats to export automatically.
 # Comment out (#) the ones you do not need.
 activeExports = [
     "STEP",
     "STL",
-    # "3MF",   # Modern 3D mesh format
+    "3MF",     # Modern 3D mesh format (this is what the slicers receive)
     # "OBJ",   # Common mesh format
     # "IGES",  # Legacy surface CAD format
     # "DXF",   # 2D/3D format for Laser Cutting and CNC
@@ -35,21 +41,24 @@ activeExports = [
 folderStep = "STEP files"
 folderStl = "STL file"
 folder3mf = "3mf"
-bypassParentFolder = "FreeCAD models"
 
-# The slicer receives only one exported file per selected object, even if the macro exports several formats.
-# STL is preferred because it is the most broadly reliable slicer input; 3MF is used next
-# when enabled, and STEP is used only as a fallback.
-slicerFormatPriority = ["STL", "3MF", "STEP", "OBJ"]
+# Folder names: these are the ones created by setupMacro. Keep them the same in the three macros.
+# Small differences in the real folders ("STL files", "stl", "Freecad Models"...) are recognised.
+bypassParentFolder = "FreeCAD models"
+projectSubfolders = ["3mf", "Images", "STEP files", "STL file", "test fit models", "PDF Drawings", "G-Code"]
+
+# The slicer receives only one exported file per object, even if the macro exports several formats.
+# The first format of this list that was exported is used, so 3MF is preferred.
+slicerFormatPriority = ["3MF", "STEP", "STL", "OBJ"]
 
 # Internal Format Routing (Do not edit unless adding new format types)
 formatRouting = {
     "STEP": {"dir": folderStep, "ext": ".step", "engine": "ImportGui"},
     "STL":  {"dir": folderStl,  "ext": ".stl",  "engine": "Mesh"},
-    "3MF":  {"dir": folder3mf,  "ext": ".3mf",  "engine": "ImportGui"},
+    "3MF":  {"dir": folder3mf,  "ext": ".3mf",  "engine": "Mesh"},
     "IGES": {"dir": "IGES files","ext": ".iges", "engine": "ImportGui"},
-    "DXF":  {"dir": "DXF files", "ext": ".dxf",  "engine": "ImportGui"},
-    "BREP": {"dir": "BREP files","ext": ".brep", "engine": "ImportGui"},
+    "DXF":  {"dir": "DXF files", "ext": ".dxf",  "engine": "DXF"},
+    "BREP": {"dir": "BREP files","ext": ".brep", "engine": "Part"},
     "GLTF": {"dir": "GLTF files","ext": ".gltf", "engine": "ImportGui"},
     "OBJ":  {"dir": "OBJ files", "ext": ".obj",  "engine": "Mesh"}
 }
@@ -58,22 +67,262 @@ formatRouting = {
 # MACRO LOGIC (Do not edit below this line)
 # ==========================================
 
-def getPreferences():
-    param = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Macros/SmartExporter")
-    slicerPath = param.GetString("slicerPath", "")
-    slicerPathTwo = param.GetString("slicerPathTwo", "")
-    launchSlicer = param.GetBool("launchSlicer", True)
-    return slicerPath, slicerPathTwo, launchSlicer
+# ------------------------------------------
+# PROJECT FOLDERS AND FILES (identical in exportMacro and imageWizard)
+# ------------------------------------------
+rootsPrefPath = "User parameter:BaseApp/Preferences/Macros/ProjectFolders"
 
-def savePreferences(slicerPath, slicerPathTwo, launchSlicer):
-    param = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Macros/SmartExporter")
-    param.SetString("slicerPath", slicerPath)
-    param.SetString("slicerPathTwo", slicerPathTwo)
-    param.SetBool("launchSlicer", launchSlicer)
+def normalizeFolderName(name):
+    """"STL file", "stl files", "STL" and "Stl_Files" are all the same folder for the user."""
+    key = "".join(char for char in name.lower() if char.isalnum())
+    key = re.sub(r"(files?|folders?)$", "", key) or key
+    return key[:-1] if len(key) > 3 and key.endswith("s") else key
+
+def listFolders(parent):
+    try:
+        return sorted(entry.name for entry in os.scandir(parent) if entry.is_dir())
+    except OSError:
+        return []
+
+def hasFiles(folder):
+    try:
+        return any(entry.is_file() for entry in os.scandir(folder))
+    except OSError:
+        return False
+
+def findFolder(parent, defaultName):
+    """
+    Path of the subfolder of parent that corresponds to defaultName, even if it is
+    spelled a bit differently. None if there is none. A folder already in use wins
+    over an empty one, then the exact name wins.
+    """
+    matches = [name for name in listFolders(parent) if normalizeFolderName(name) == normalizeFolderName(defaultName)]
+    if not matches:
+        return None
+    matches.sort(key=lambda name: (not hasFiles(os.path.join(parent, name)), name != defaultName, name))
+    return os.path.join(parent, matches[0])
+
+def getOutputFolder(projectRoot, defaultName):
+    return findFolder(projectRoot, defaultName) or os.path.join(projectRoot, defaultName)
+
+def countProjectFolders(folder):
+    return sum(1 for name in [bypassParentFolder] + projectSubfolders if findFolder(folder, name))
+
+def guessProjectRoot(docDir):
+    # 1. The file is in "FreeCAD models", or in a subfolder of it
+    current = docDir
+    for _ in range(4):
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        if normalizeFolderName(os.path.basename(current)) == normalizeFolderName(bypassParentFolder):
+            return parent
+        current = parent
+    # 2. The file is next to the project subfolders
+    if countProjectFolders(docDir) > 0:
+        return docDir
+    # 3. The file is in some other subfolder of a project
+    if countProjectFolders(os.path.dirname(docDir)) >= 2:
+        return os.path.dirname(docDir)
+    return docDir
+
+def loadChosenRoots():
+    try:
+        data = json.loads(FreeCAD.ParamGet(rootsPrefPath).GetString("roots", "{}"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+def getProjectRoot(doc):
+    """The folder the user chose for this file, or else the most likely one."""
+    chosen = loadChosenRoots().get(os.path.normcase(doc.FileName))
+    if isinstance(chosen, str) and os.path.isdir(chosen):
+        return chosen
+    return guessProjectRoot(os.path.dirname(os.path.abspath(doc.FileName)))
+
+def saveProjectRoot(doc, root):
+    roots = loadChosenRoots()
+    roots.pop(os.path.normcase(doc.FileName), None)
+    if root != guessProjectRoot(os.path.dirname(os.path.abspath(doc.FileName))):
+        roots[os.path.normcase(doc.FileName)] = root
+    FreeCAD.ParamGet(rootsPrefPath).SetString("roots", json.dumps(roots))
+
+def checkDocumentFolder(doc):
+    """False (after telling the user why) if there is no folder to save files in."""
+    if not doc.FileName:
+        QtWidgets.QMessageBox.critical(FreeCADGui.getMainWindow(), "Unsaved Document", "This document has not been saved yet.\nPlease save it first, so the macro knows where the project is.")
+        return False
+    if not os.path.isdir(os.path.dirname(os.path.abspath(doc.FileName))):
+        QtWidgets.QMessageBox.critical(FreeCADGui.getMainWindow(), "Missing Folder", f"The folder of this document does not exist any more. It was probably moved or renamed:\n{os.path.dirname(doc.FileName)}\n\nPlease use 'Save As' first.")
+        return False
+    return True
+
+class ProjectFolderBox(QtWidgets.QGroupBox):
+    """Shows where the files will be saved and lets the user change it."""
+    def __init__(self, doc, folderNames):
+        super().__init__("Where the files are saved")
+        self.docDir = os.path.dirname(os.path.abspath(doc.FileName))
+        self.folderNames = folderNames
+        self.root = getProjectRoot(doc)
+        layout = QtWidgets.QHBoxLayout(self)
+        self.label = QtWidgets.QLabel()
+        self.label.setTextFormat(QtCore.Qt.PlainText)
+        self.label.setWordWrap(True)
+        layout.addWidget(self.label, 1)
+        button = QtWidgets.QPushButton("Change...")
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _=False: self.choose())
+        layout.addWidget(button)
+        self.refresh()
+
+    def choose(self):
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Select the project folder (the one that contains 'FreeCAD models')", self.root)
+        if folder:
+            folder = os.path.normpath(folder)
+            # Picking "FreeCAD models", "Images"... instead of the project folder is an easy mistake
+            known = [normalizeFolderName(name) for name in [bypassParentFolder] + projectSubfolders]
+            if normalizeFolderName(os.path.basename(folder)) in known and countProjectFolders(os.path.dirname(folder)) >= 2:
+                folder = os.path.dirname(folder)
+            self.root = folder
+            self.refresh()
+
+    def refresh(self):
+        outputs = [getOutputFolder(self.root, name) for name in self.folderNames]
+        text = f"Project folder: {self.root}\nSubfolders: " + ", ".join(
+            os.path.basename(path) + ("" if os.path.isdir(path) else " (new)") for path in outputs)
+        if self.docDir != self.root:
+            others = [findFolder(self.docDir, name) for name in self.folderNames]
+            others = [path for path in others if path and hasFiles(path)]
+            if others:
+                text += "\nWarning: there are other files here, they will not be touched: " + ", ".join(others)
+        self.label.setText(text)
+
+def cleanFileName(name):
+    """Make a name that is valid on Windows too, whatever the user typed."""
+    name = "".join(char for char in name if ord(char) >= 32).strip()[:150].rstrip(". ")
+    if name.split(".")[0].strip().upper() in {"CON", "PRN", "AUX", "NUL"} | {f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10)}:
+        name = "_" + name
+    return name or "Unnamed"
+
+def askExistingFiles(paths, keepText):
+    """
+    Ask once, before anything is written, what to do with the files that already exist.
+    Returns the set of paths to replace, or None if the user cancelled.
+    """
+    if not paths:
+        return set()
+
+    def ask(text, details, buttonTexts):
+        msg = QtWidgets.QMessageBox(FreeCADGui.getMainWindow())
+        msg.setWindowTitle("Files Already Exist")
+        msg.setIcon(QtWidgets.QMessageBox.Question)
+        msg.setText(text)
+        msg.setInformativeText(details)
+        buttons = [msg.addButton(buttonText, QtWidgets.QMessageBox.ActionRole) for buttonText in buttonTexts]
+        cancel = msg.addButton(QtWidgets.QMessageBox.Cancel)
+        # Pressing Enter or Esc by mistake never replaces anything
+        msg.setDefaultButton(cancel)
+        msg.setEscapeButton(cancel)
+        runDialog(msg)
+        clicked = msg.clickedButton()
+        return next((text for text, button in zip(buttonTexts, buttons) if button == clicked), None)
+
+    if len(paths) > 1:
+        shown = "\n".join(os.path.join(os.path.basename(os.path.dirname(path)), os.path.basename(path)) for path in paths[:12])
+        if len(paths) > 12:
+            shown += f"\n... and {len(paths) - 12} more"
+        answer = ask(f"{len(paths)} files already exist. Do you want to replace them?", shown,
+                     ["Replace all", keepText, "Ask one by one"])
+        if answer is None:
+            return None
+        if answer != "Ask one by one":
+            return set(paths) if answer == "Replace all" else set()
+
+    replaced = set()
+    for path in paths:
+        answer = ask(f"'{os.path.basename(path)}' already exists. Do you want to replace it?", os.path.dirname(path),
+                     ["Replace", keepText])
+        if answer is None:
+            return None
+        if answer == "Replace":
+            replaced.add(path)
+    return replaced
+
+def writeSafely(outPath, writer):
+    """
+    Let writer(path) create the file in a temporary folder, and move it in place only
+    if it worked: a failure never damages the file that was already there.
+    """
+    outDir = os.path.dirname(outPath)
+    os.makedirs(outDir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=outDir, prefix="tmp_") as tempDir:
+        tempPath = os.path.join(tempDir, os.path.basename(outPath))
+        writer(tempPath)
+        # Some FreeCAD functions fail without raising any error
+        if not os.path.isfile(tempPath) or os.path.getsize(tempPath) == 0:
+            raise RuntimeError("FreeCAD did not write the file")
+        for name in os.listdir(tempDir):
+            try:
+                os.replace(os.path.join(tempDir, name), os.path.join(outDir, name))
+            except PermissionError:
+                raise RuntimeError(f"cannot replace '{name}': is it open in another program, or read-only?")
+
+def runDialog(dialog):
+    # exec_ only exists in older PySide versions, exec only in newer ones
+    return dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
+
+prefPath = "User parameter:BaseApp/Preferences/Macros/SmartExporter"
+
+def getSlicerPreferences():
+    param = FreeCAD.ParamGet(prefPath)
+    path, pathTwo = param.GetString("slicerPath", ""), param.GetString("slicerPathTwo", "")
+    launchBefore = param.GetBool("launchSlicer", True) # Older versions had a single choice for both slicers
+    return {
+        "path": path,
+        "launch": param.GetBool("launchSlicerOne", launchBefore),
+        "pathTwo": pathTwo,
+        "launchTwo": param.GetBool("launchSlicerTwo", launchBefore and bool(pathTwo)),
+        "useSecond": param.GetBool("useSecondSlicer", bool(pathTwo)),
+    }
+
+def saveSlicerPreferences(values):
+    param = FreeCAD.ParamGet(prefPath)
+    param.SetString("slicerPath", values["path"])
+    param.SetBool("launchSlicerOne", values["launch"])
+    param.SetString("slicerPathTwo", values["pathTwo"])
+    param.SetBool("launchSlicerTwo", values["launchTwo"])
+    param.SetBool("useSecondSlicer", values["useSecond"])
+
+def getScopePreferences():
+    param = FreeCAD.ParamGet(prefPath)
+    return param.GetBool("onlyVisible", True), param.GetBool("includeReferenced", True)
+
+def saveScopePreferences(onlyVisible, includeReferenced):
+    param = FreeCAD.ParamGet(prefPath)
+    param.SetBool("onlyVisible", onlyVisible)
+    param.SetBool("includeReferenced", includeReferenced)
+
+def loadAllUnchecked():
+    try:
+        data = json.loads(FreeCAD.ParamGet(prefPath).GetString("uncheckedObjects", "{}"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+def getUncheckedKeys(doc):
+    """Objects the user unticked the last time this same file was exported."""
+    return set(loadAllUnchecked().get(os.path.normcase(doc.FileName), []))
+
+def saveUncheckedKeys(doc, keys):
+    data = loadAllUnchecked()
+    data.pop(os.path.normcase(doc.FileName), None)
+    if keys:
+        data[os.path.normcase(doc.FileName)] = sorted(keys)
+    FreeCAD.ParamGet(prefPath).SetString("uncheckedObjects", json.dumps(data))
 
 def sanitizeFileName(nameStr):
     cleanName = "".join("_" if char in '\\/*?:"<>|' else char for char in nameStr)
-    return cleanName.strip() or "Unnamed"
+    return cleanFileName(cleanName)
 
 def getSlicerFiles(exportedFilesByObject):
     slicerFiles = []
@@ -84,145 +333,482 @@ def getSlicerFiles(exportedFilesByObject):
                 break
     return slicerFiles
 
-class ExportWizardDialog(QtWidgets.QDialog):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Export wizard")
-        self.setModal(True)
-        self.resize(550, 250)
-        
-        mainLayout = QtWidgets.QVBoxLayout(self)
-        
-        self.slicerPath, self.slicerPathTwo, self.launchSlicer = getPreferences()
-        
-        # --- PATH CONFIGURATION BLOCK ---
-        # Slicer 1 UI
-        displayText = f"Slicer 1: {self.slicerPath}" if self.slicerPath else "Slicer 1: Not set"
-        self.pathLabel = QtWidgets.QLabel(displayText)
-        self.pathLabel.setWordWrap(True)
-        mainLayout.addWidget(self.pathLabel)
-    
-        if self.slicerPath:
-            self.changePathCheckbox = QtWidgets.QCheckBox("Change Slicer 1 Executable Path")
-        else:
-            self.changePathCheckbox = QtWidgets.QCheckBox("Set Slicer 1 Executable Path (Required for auto-launch)")
-            self.changePathCheckbox.setChecked(True)
-            self.changePathCheckbox.setEnabled(False)
-        mainLayout.addWidget(self.changePathCheckbox)
-        
-        # Slicer 2 UI (Conditional)
-        if enableSecondSlicer:
-            line = QtWidgets.QFrame()
-            line.setFrameShape(QtWidgets.QFrame.HLine)
-            line.setFrameShadow(QtWidgets.QFrame.Sunken)
-            mainLayout.addWidget(line)
-            
-            displayTextTwo = f"Slicer 2: {self.slicerPathTwo}" if self.slicerPathTwo else "Slicer 2: Not set"
-            self.pathLabelTwo = QtWidgets.QLabel(displayTextTwo)
-            self.pathLabelTwo.setWordWrap(True)
-            mainLayout.addWidget(self.pathLabelTwo)
-            
-            if self.slicerPathTwo:
-                self.changePathTwoCheckbox = QtWidgets.QCheckBox("Change Slicer 2 Executable Path")
-            else:
-                self.changePathTwoCheckbox = QtWidgets.QCheckBox("Set Slicer 2 Executable Path (Required for dual launch)")
-                self.changePathTwoCheckbox.setChecked(True)
-                self.changePathTwoCheckbox.setEnabled(False)
-            mainLayout.addWidget(self.changePathTwoCheckbox)
-        
-        # --- LAUNCH SETTINGS BLOCK ---
-        mainLayout.addSpacing(15)
-        
-        self.launchCheckbox = QtWidgets.QCheckBox("Launch Slicer(s) after export")
-        self.launchCheckbox.setChecked(self.launchSlicer)
-        mainLayout.addWidget(self.launchCheckbox)
+def resolveLink(obj):
+    """Follow App::Links down to the real object (None if the link is broken)."""
+    for _ in range(50):
+        if not (obj.isDerivedFrom("App::Link") or obj.TypeId in ("App::LinkElement", "Assembly::AssemblyLink")):
+            return obj
+        target = getattr(obj, "LinkedObject", None)
+        if target is None:
+            return None
+        obj = target
+    return None
 
-        self.launchCheckbox.toggled.connect(self.onLaunchToggled)
-        
+def isBinder(obj):
+    return "Binder" in obj.TypeId
+
+def isBody(obj):
+    return obj.TypeId == "PartDesign::Body"
+
+def isContainer(obj):
+    """Things that only hold other objects: Parts, Assemblies, groups, link groups."""
+    if isBody(obj):
+        return False
+    return (obj.TypeId == "App::LinkGroup" or obj.hasExtension("App::GroupExtension")
+            or obj.hasExtension("App::GeoFeatureGroupExtension"))
+
+def getContainerChildren(obj):
+    if obj.TypeId == "App::LinkGroup":
+        return list(obj.ElementList)
+    return list(getattr(obj, "Group", []))
+
+def isMeshObject(obj):
+    return obj.isDerivedFrom("Mesh::Feature")
+
+def isPrintable(obj):
+    if isMeshObject(obj):
+        return obj.Mesh.CountFacets > 0
+    shape = getattr(obj, "Shape", None)
+    try:
+        return shape is not None and not shape.isNull() and len(shape.Solids) > 0
+    except Exception:
+        return False
+
+def getNestedNames(doc):
+    """Names of objects that are only ingredients or children of something else in doc's tree."""
+    consumed, contained = set(), set()
+    for obj in doc.Objects:
+        if isBinder(obj) or obj.isDerivedFrom("App::Link"):
+            continue
+        if isContainer(obj):
+            contained.update(child.Name for child in getContainerChildren(obj))
+        elif isBody(obj):
+            consumed.update(child.Name for child in obj.Group)
+        elif hasattr(obj, "Shape") and obj.ViewObject and hasattr(obj.ViewObject, "claimChildren"):
+            # e.g. the base and the tool of a boolean cut
+            consumed.update(child.Name for child in obj.ViewObject.claimChildren())
+    return consumed, contained
+
+def collectExportables(doc, startObjects=None):
+    """
+    Walk the dependency tree of doc (or only startObjects and their content) and
+    list every single printable object once.
+    Containers are opened, links are followed, shape binders are ignored.
+    Each entry: {"obj", "label", "key", "visible", "referenced"}
+    """
+    entries = {}
+    nestedCache = {}
+    expanded = set()
+
+    def nested(ownerDoc):
+        if ownerDoc.Name not in nestedCache:
+            nestedCache[ownerDoc.Name] = getNestedNames(ownerDoc)
+        return nestedCache[ownerDoc.Name]
+
+    def visit(obj, parentVisible):
+        visible = parentVisible and bool(obj.Visibility)
+        real = resolveLink(obj)
+        if real is None or isBinder(real):
+            return
+        if isContainer(real):
+            # Visit a container once per visibility state: enough for an accurate result
+            # and safe against circular references.
+            state = (real.Document.Name, real.Name, visible)
+            if state in expanded:
+                return
+            expanded.add(state)
+            consumed = nested(real.Document)[0]
+            for child in getContainerChildren(real):
+                if child.Document != real.Document or child.Name not in consumed:
+                    visit(child, visible)
+            return
+        if not isPrintable(real):
+            return
+        referenced = real.Document != doc
+        key = f"{os.path.basename(real.Document.FileName) or real.Document.Name}#{real.Name}" if referenced else real.Name
+        entry = entries.setdefault((real.Document.Name, real.Name),
+                                   {"obj": real, "label": obj.Label, "key": key, "visible": False, "referenced": referenced})
+        if obj == real:
+            # The name of the object itself wins over the name of a link to it
+            entry["label"] = real.Label
+        entry["visible"] = entry["visible"] or visible
+
+    if startObjects is not None:
+        for obj in startObjects:
+            visit(obj, True)
+        return list(entries.values())
+
+    consumed, contained = nested(doc)
+    for obj in doc.Objects:
+        if obj.Name not in consumed and obj.Name not in contained:
+            visit(obj, True)
+    return list(entries.values())
+
+def collectSelected(selection):
+    """
+    Turn the selection into export entries. Something selected inside a Body (a face,
+    a sketch, a pad...) counts as the whole Body. A selected Part or Assembly is one
+    single file. Returns (entries, labels of the selected objects without any solid).
+    """
+    entries, ignored = {}, []
+    for obj in selection:
+        parent = obj.getParentGeoFeatureGroup()
+        if parent and isBody(parent):
+            obj = parent
+        real = resolveLink(obj)
+        if real is None or isBinder(real):
+            usable = False
+        elif isContainer(real):
+            usable = any(entry["visible"] for entry in collectExportables(real.Document, getContainerChildren(real)))
+        else:
+            usable = isPrintable(real)
+        if usable:
+            entries[obj.Name] = {"obj": obj, "label": obj.Label, "key": obj.Name,
+                                 "visible": bool(obj.Visibility), "referenced": False}
+        else:
+            ignored.append(obj.Label)
+    return list(entries.values()), ignored
+
+def assignFileNames(entries, activeDoc):
+    """
+    One unique file name per entry. Referenced parts are often all called "Body",
+    so on a clash the name of their document is put in front.
+    """
+    labels = [sanitizeFileName(entry["label"]).replace(" ", "_") for entry in entries]
+    lowered = [label.lower() for label in labels]
+    used, names = set(), []
+    for entry, label in zip(entries, labels):
+        name = label
+        ownerDoc = entry["obj"].Document
+        if lowered.count(label.lower()) > 1 and ownerDoc != activeDoc:
+            name = f"{sanitizeFileName(ownerDoc.Label).replace(' ', '_')}_{label}"
+        candidate, counter = name, 2
+        while candidate.lower() in used:
+            candidate = f"{name}_{counter}"
+            counter += 1
+        used.add(candidate.lower())
+        names.append(candidate)
+    return names
+
+def getSlicerHelp():
+    """How to find the slicer executable on the current operating system."""
+    if sys.platform.startswith("win"):
+        return ("<b>How to find your slicer:</b><ol>"
+                "<li>Open the Start menu and type the name of the slicer.</li>"
+                "<li>Right click it and choose <i>Open file location</i>.</li>"
+                "<li>If that folder only has a shortcut (small arrow on the icon), right click "
+                "the shortcut and choose <i>Open file location</i> again.</li>"
+                "<li>Hold Shift, right click the slicer's .exe file, choose <i>Copy as path</i> "
+                "and paste it below. Or click Browse... and select that file.</li></ol>")
+    if sys.platform == "darwin":
+        return ("<b>How to find your slicer:</b> click Browse..., open the <i>Applications</i> "
+                "folder and select the slicer.")
+    return ("<b>How to find your slicer:</b> select its AppImage with Browse..., or run "
+            "<i>which</i> followed by the slicer's command in a terminal and paste the result below.")
+
+class SlicerRow(QtWidgets.QWidget):
+    """One slicer: whether to launch it after the export, and where its program is."""
+    def __init__(self, title, path, launch):
+        super().__init__()
+        self.title = title
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.launchCheckbox = QtWidgets.QCheckBox(f"Launch {title}:")
+        self.launchCheckbox.setChecked(launch)
+        self.pathEdit = QtWidgets.QLineEdit(path)
+        self.pathEdit.setPlaceholderText("Paste the path here, or click Browse...")
+        browse = QtWidgets.QPushButton("Browse...")
+        browse.setAutoDefault(False)
+        browse.clicked.connect(lambda _=False: self.browse())
+        layout.addWidget(self.launchCheckbox)
+        layout.addWidget(self.pathEdit, 1)
+        layout.addWidget(browse)
+
+    def getPath(self):
+        # "Copy as path" in Windows adds quotes
+        return self.pathEdit.text().strip().strip('"').strip()
+
+    def browse(self):
+        selectedFile, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, f"Select the executable of {self.title}", os.path.dirname(self.getPath()),
+            "Executables (*.exe *.AppImage *.app);;All Files (*)")
+        if selectedFile:
+            self.pathEdit.setText(os.path.normpath(selectedFile))
+            self.launchCheckbox.setChecked(True)
+
+    def findProblem(self):
+        """What is wrong with the path, or None."""
+        path = self.getPath()
+        if not path:
+            return "Its path is empty."
+        if path.lower().endswith(".lnk"):
+            return f"This is only a shortcut:\n{path}\nRight click it, choose 'Open file location' and use the .exe file you find there."
+        if os.path.isdir(path) and not path.endswith(".app"):
+            return f"This is a folder:\n{path}\nChoose the slicer's program file inside it."
+        if not os.path.exists(path):
+            return f"This program was not found:\n{path}"
+        return None
+
+class ExportWizardDialog(QtWidgets.QDialog):
+    def __init__(self, doc, entries, selectedEntries, ignoredLabels):
+        super().__init__(FreeCADGui.getMainWindow())
+        self.setWindowTitle(f"Export wizard ({macroVersion})")
+        self.setModal(True)
+
+        self.doc = doc
+        self.entries = entries
+        self.selectedEntries = selectedEntries
+        self.ignoredLabels = ignoredLabels
+
+        mainLayout = QtWidgets.QVBoxLayout(self)
+
+        # --- WHAT TO EXPORT BLOCK ---
+        self.buildScopeBlock(mainLayout)
+        self.folderBox = ProjectFolderBox(doc, [formatRouting[fmt]["dir"] for fmt in getActiveFormats()])
+        mainLayout.addWidget(self.folderBox)
+
+        # --- SLICER BLOCK ---
+        slicerGroup = QtWidgets.QGroupBox("Slicers")
+        slicerLayout = QtWidgets.QVBoxLayout(slicerGroup)
+        helpLabel = QtWidgets.QLabel(getSlicerHelp())
+        helpLabel.setWordWrap(True)
+        slicerLayout.addWidget(helpLabel)
+
+        slicers = getSlicerPreferences()
+        self.slicerRow = SlicerRow("Slicer 1", slicers["path"], slicers["launch"])
+        slicerLayout.addWidget(self.slicerRow)
+        self.secondCheckbox = QtWidgets.QCheckBox("Use a second slicer")
+        self.secondCheckbox.setChecked(slicers["useSecond"])
+        slicerLayout.addWidget(self.secondCheckbox)
+        self.slicerRowTwo = SlicerRow("Slicer 2", slicers["pathTwo"], slicers["launchTwo"])
+        self.slicerRowTwo.setVisible(slicers["useSecond"])
+        slicerLayout.addWidget(self.slicerRowTwo)
+        self.secondCheckbox.toggled.connect(self.onSecondToggled)
+        mainLayout.addWidget(slicerGroup)
+
         # --- BUTTONS BLOCK ---
-        mainLayout.addSpacing(10)
         btnLayout = QtWidgets.QHBoxLayout()
         self.btnExport = QtWidgets.QPushButton("Export")
         self.btnCancel = QtWidgets.QPushButton("Cancel")
+        self.btnExport.setDefault(True)
         btnLayout.addWidget(self.btnExport)
         btnLayout.addWidget(self.btnCancel)
         mainLayout.addLayout(btnLayout)
-        
+
         self.btnExport.clicked.connect(self.onExport)
         self.btnCancel.clicked.connect(self.reject)
 
-    def onLaunchToggled(self, state):
-        if not self.slicerPath:
-            self.changePathCheckbox.setEnabled(state)
-            self.changePathCheckbox.setChecked(state)
-        if enableSecondSlicer and not self.slicerPathTwo:
-            self.changePathTwoCheckbox.setEnabled(state)
-            self.changePathTwoCheckbox.setChecked(state)
+        self.fitHeight()
+
+    def fitHeight(self):
+        # Wrapped texts make Qt underestimate the height: ask for the one that really fits
+        layout = self.layout()
+        layout.activate()
+        self.setMinimumWidth(560)
+        neededHeight = max(layout.totalHeightForWidth(560), layout.totalSizeHint().height())
+        self.setMinimumHeight(neededHeight)
+        self.resize(max(self.width(), 560), neededHeight)
+
+    def onSecondToggled(self, state):
+        self.slicerRowTwo.setVisible(state)
+        self.fitHeight()
+
+    def buildScopeBlock(self, mainLayout):
+        self.unchecked = getUncheckedKeys(self.doc)
+        self.uncheckedSelected = set()
+        onlyVisible, includeReferenced = getScopePreferences()
+
+        group = QtWidgets.QGroupBox("Choose what to export")
+        layout = QtWidgets.QVBoxLayout(group)
+
+        if self.ignoredLabels:
+            ignoredLabel = QtWidgets.QLabel("Selected but ignored, because there is no visible solid in it: "
+                                            + ", ".join(self.ignoredLabels))
+            ignoredLabel.setWordWrap(True)
+            layout.addWidget(ignoredLabel)
+
+        self.scopeCombo = QtWidgets.QComboBox()
+        if self.selectedEntries:
+            self.scopeCombo.addItem("Only the selected objects", "selected")
+        self.scopeCombo.addItem("Only visible objects", "visible")
+        self.scopeCombo.addItem("All objects, hidden ones too", "all")
+        # A selection always comes first, otherwise the last choice is used
+        if not self.selectedEntries:
+            self.scopeCombo.setCurrentIndex(0 if onlyVisible else 1)
+        layout.addWidget(self.scopeCombo)
+
+        self.referencedCheckbox = QtWidgets.QCheckBox("Include objects referenced from other documents")
+        self.referencedCheckbox.setChecked(includeReferenced)
+        layout.addWidget(self.referencedCheckbox)
+
+        self.objectList = QtWidgets.QListWidget()
+        self.objectList.setMinimumHeight(160)
+        layout.addWidget(self.objectList)
+
+        tickLayout = QtWidgets.QHBoxLayout()
+        btnAll = QtWidgets.QPushButton("Tick all")
+        btnNone = QtWidgets.QPushButton("Untick all")
+        for button, ticked in ((btnAll, True), (btnNone, False)):
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda _=False, state=ticked: self.setAllTicked(state))
+            tickLayout.addWidget(button)
+        layout.addLayout(tickLayout)
+        mainLayout.addWidget(group, 1)
+
+        self.refreshObjectList()
+        self.scopeCombo.currentIndexChanged.connect(self.refreshObjectList)
+        self.referencedCheckbox.toggled.connect(self.refreshObjectList)
+        self.objectList.itemChanged.connect(self.onItemChanged)
+
+    def currentUnchecked(self):
+        # What is unticked in a selection is not remembered: it only matters this time
+        return self.uncheckedSelected if self.scopeCombo.currentData() == "selected" else self.unchecked
+
+    def refreshObjectList(self, *_):
+        scope = self.scopeCombo.currentData()
+        includeReferenced = self.referencedCheckbox.isChecked()
+        self.referencedCheckbox.setVisible(scope != "selected" and any(entry["referenced"] for entry in self.entries))
+        if scope == "selected":
+            self.shownEntries = self.selectedEntries
+        else:
+            self.shownEntries = [entry for entry in self.entries
+                                 if (entry["visible"] or scope == "all")
+                                 and (includeReferenced or not entry["referenced"])]
+        unchecked = self.currentUnchecked()
+        self.objectList.blockSignals(True)
+        self.objectList.clear()
+        for entry in self.shownEntries:
+            text = entry["label"]
+            if entry["referenced"]:
+                text += f"   (from {entry['obj'].Document.Label})"
+            if not entry["visible"]:
+                text += "   [hidden]"
+            item = QtWidgets.QListWidgetItem(text)
+            item.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.Unchecked if entry["key"] in unchecked else QtCore.Qt.Checked)
+            self.objectList.addItem(item)
+        self.objectList.blockSignals(False)
+
+    def onItemChanged(self, item):
+        key = self.shownEntries[self.objectList.row(item)]["key"]
+        if item.checkState() == QtCore.Qt.Checked:
+            self.currentUnchecked().discard(key)
+        else:
+            self.currentUnchecked().add(key)
+
+    def setAllTicked(self, ticked):
+        for row in range(self.objectList.count()):
+            self.objectList.item(row).setCheckState(QtCore.Qt.Checked if ticked else QtCore.Qt.Unchecked)
 
     def onExport(self):
-        launchRequested = self.launchCheckbox.isChecked()
-        currentPath = self.slicerPath
-        currentPathTwo = self.slicerPathTwo
+        self.entriesToExport = [entry for entry in self.shownEntries if entry["key"] not in self.currentUnchecked()]
+        if not self.entriesToExport:
+            QtWidgets.QMessageBox.warning(self, "Nothing To Export", "Please tick at least one object to export.")
+            return
 
-        # Slicer 1 Path Handling
-        if self.changePathCheckbox.isChecked() and launchRequested:
-            selectedFile, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select Slicer 1 Executable", "", "Executables (*.exe *.AppImage *.app);;All Files (*)")
-            if not selectedFile:
-                return
-            currentPath = os.path.normpath(selectedFile)
-            
-            if not self.slicerPath:
-                self.changePathCheckbox.setEnabled(True)
-                self.changePathCheckbox.setText("Change Slicer 1 Executable Path")
-            
-            self.slicerPath = currentPath
-            self.pathLabel.setText(f"Slicer 1: {self.slicerPath}")
-            self.changePathCheckbox.setChecked(False)
+        # A hidden second slicer is never launched, but its settings are kept
+        rows = [self.slicerRow] + ([self.slicerRowTwo] if self.secondCheckbox.isChecked() else [])
+        self.slicersToLaunch = []
+        for row in rows:
+            if row.launchCheckbox.isChecked():
+                problem = row.findProblem()
+                if problem:
+                    QtWidgets.QMessageBox.warning(self, f"Check {row.title}", f"{problem}\n\nPlease correct the path of {row.title}, or untick it.")
+                    return
+                self.slicersToLaunch.append(row.getPath())
 
-        # Slicer 2 Path Handling
-        if enableSecondSlicer and self.changePathTwoCheckbox.isChecked() and launchRequested:
-            selectedFileTwo, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select Slicer 2 Executable", "", "Executables (*.exe *.AppImage *.app);;All Files (*)")
-            if not selectedFileTwo:
-                return
-            currentPathTwo = os.path.normpath(selectedFileTwo)
-            
-            if not self.slicerPathTwo:
-                self.changePathTwoCheckbox.setEnabled(True)
-                self.changePathTwoCheckbox.setText("Change Slicer 2 Executable Path")
-            
-            self.slicerPathTwo = currentPathTwo
-            self.pathLabelTwo.setText(f"Slicer 2: {self.slicerPathTwo}")
-            self.changePathTwoCheckbox.setChecked(False)
-
-        # Validation (Persistent Dialog logic)
-        if launchRequested:
-            if not os.path.exists(currentPath):
-                QtWidgets.QMessageBox.warning(self, "Missing Slicer 1", "The specified Slicer 1 path is invalid or missing.\nPlease set a valid path or uncheck 'Launch Slicer(s)'.")
-                return
-                
-            if enableSecondSlicer and not os.path.exists(currentPathTwo):
-                QtWidgets.QMessageBox.warning(self, "Missing Slicer 2", "The specified Slicer 2 path is invalid or missing.\nPlease set a valid path or uncheck 'Launch Slicer(s)'.")
-                return
-
-        self.finalSlicerPath = currentPath
-        self.finalSlicerPathTwo = currentPathTwo
-        self.finalLaunchState = launchRequested
-        
-        savePreferences(self.finalSlicerPath, self.finalSlicerPathTwo, self.finalLaunchState)
+        saveProjectRoot(self.doc, self.folderBox.root)
+        saveSlicerPreferences({
+            "path": self.slicerRow.getPath(), "launch": self.slicerRow.launchCheckbox.isChecked(),
+            "pathTwo": self.slicerRowTwo.getPath(), "launchTwo": self.slicerRowTwo.launchCheckbox.isChecked(),
+            "useSecond": self.secondCheckbox.isChecked(),
+        })
+        scope = self.scopeCombo.currentData()
+        if scope != "selected":
+            saveScopePreferences(scope == "visible", self.referencedCheckbox.isChecked())
+            saveUncheckedKeys(self.doc, self.unchecked)
         self.accept()
 
+def getActiveFormats():
+    """The formats of activeExports, forgiving about upper and lower case. Unknown ones are ignored."""
+    formats = [str(fmt).strip().upper() for fmt in activeExports]
+    return [fmt for fmt in dict.fromkeys(formats) if fmt in formatRouting]
+
+def exportFile(obj, fmt, outPath):
+    engine = formatRouting[fmt]["engine"]
+    if engine == "Mesh":
+        Mesh.export([obj], outPath)
+    elif isMeshObject(resolveLink(obj) or obj):
+        raise ValueError(f"a mesh cannot be exported as {fmt}")
+    elif engine == "Part":
+        Part.export([obj], outPath)
+    elif engine == "DXF":
+        Import.writeDXFObject([obj], outPath, 14, False)
+    elif isContainer(resolveLink(obj) or obj):
+        # Skip the hidden content, as the mesh formats do. Besides, FreeCAD 1.0 crashes
+        # when it writes a STEP file of a container that has hidden objects inside.
+        ImportGui.export([obj], outPath, {"exportHidden": False})
+    else:
+        ImportGui.export([obj], outPath)
+    if not os.path.exists(outPath):
+        raise RuntimeError("FreeCAD did not write the file")
+    # FreeCAD can also write a file with nothing inside, which slicers refuse to open
+    if engine == "Mesh" and Mesh.Mesh(outPath).CountFacets == 0:
+        raise RuntimeError("the exported file was empty (is the object, or everything inside it, hidden?)")
+
+def launchSlicers(slicerPaths, slicerFiles):
+    errors = []
+    for index, path in enumerate(slicerPaths):
+        if index > 0:
+            time.sleep(2) # Prevent extreme CPU spikes that hang FreeCAD UI
+        try:
+            # On macOS an .app is a folder and has to be opened through 'open'
+            command = ["open", "-a", path] if path.endswith(".app") else [path]
+            subprocess.Popen(command + slicerFiles)
+            FreeCAD.Console.PrintMessage(f"Slicer launched: {path}\n")
+        except OSError as e:
+            errors.append(f"Could not launch {path}: {e}")
+    return errors
+
 def exportObjects():
-    selection = FreeCADGui.Selection.getSelection()
-    if not selection:
-        QtWidgets.QMessageBox.warning(None, "No Selection", "Please select one or more objects in the Tree View to export.")
-        return
-
     doc = FreeCAD.ActiveDocument
-    if not doc or not doc.FileName:
-        QtWidgets.QMessageBox.critical(None, "Unsaved Document", "The current document has not been saved yet.\nPlease save the document first so the exporter knows where to place the files.")
+    if not doc:
+        QtWidgets.QMessageBox.warning(None, "No Document Open", "Please open a FreeCAD document first.")
+        return
+    if not checkDocumentFolder(doc):
+        return
+    formats = getActiveFormats()
+    unknown = [fmt for fmt in activeExports if str(fmt).strip().upper() not in formatRouting]
+    if unknown or not formats:
+        QtWidgets.QMessageBox.critical(None, "Wrong Configuration", "Please check 'activeExports' at the top of the macro.\n"
+                                       + (f"Unknown formats: {', '.join(map(str, unknown))}\n" if unknown else "")
+                                       + f"Available formats: {', '.join(formatRouting)}")
         return
 
-    # Auto-save the document before proceeding
+    selectedEntries, ignoredLabels = collectSelected(FreeCADGui.Selection.getSelection())
+    entries = collectExportables(doc)
+    if not entries and not selectedEntries:
+        QtWidgets.QMessageBox.warning(None, "Nothing To Export", "This document does not contain any solid object to export.")
+        return
+
+    dialog = ExportWizardDialog(doc, entries, selectedEntries, ignoredLabels)
+    if runDialog(dialog) != QtWidgets.QDialog.Accepted:
+        return
+
+    # Decide every file name, and ask about the existing ones, before touching anything
+    projectRoot = dialog.folderBox.root
+    chosen = dialog.entriesToExport
+    outDirs = {fmt: getOutputFolder(projectRoot, formatRouting[fmt]["dir"]) for fmt in formats}
+    plan = [(entry, {fmt: os.path.join(outDirs[fmt], safeName + formatRouting[fmt]["ext"]) for fmt in formats})
+            for entry, safeName in zip(chosen, assignFileNames(chosen, doc))]
+    existing = [path for _, paths in plan for path in paths.values() if os.path.exists(path)]
+    replaced = askExistingFiles(existing, "Keep the old files" if len(existing) > 1 else "Keep the old file")
+    if replaced is None:
+        FreeCAD.Console.PrintMessage("Export cancelled by user, nothing was changed.\n")
+        return
+    kept = set(existing) - replaced
+
+    # Auto-save the document before exporting
     try:
         doc.save()
         FreeCAD.Console.PrintMessage("Document auto-saved successfully before export.\n")
@@ -230,94 +816,38 @@ def exportObjects():
         QtWidgets.QMessageBox.warning(None, "Save Failed", f"Could not auto-save the document: {str(e)}")
         return
 
-    docDir = os.path.dirname(doc.FileName)
-    if os.path.basename(docDir) == bypassParentFolder:
-        projectRoot = os.path.dirname(docDir)
-    else:
-        projectRoot = docDir 
-
-    dialog = ExportWizardDialog()
-    if dialog.exec_() != QtWidgets.QDialog.Accepted:
-        return 
-
-    exportedFiles = []
     exportedFilesByObject = []
-    overwriteAll = False
-    skipAll = False
-
-    try:
-        for obj in selection:
-            safeName = sanitizeFileName(obj.Label).replace(" ", "_")
-            objectExports = {}
-            
-            for fmt in activeExports:
-                if fmt not in formatRouting:
-                    continue
-                
-                route = formatRouting[fmt]
-                outDir = os.path.join(projectRoot, route["dir"])
-                os.makedirs(outDir, exist_ok=True)
-                outPath = os.path.join(outDir, f"{safeName}{route['ext']}")
-                
-                # File overwrite logic
-                if os.path.exists(outPath):
-                    if skipAll:
-                        continue
-                    
-                    if not overwriteAll:
-                        msg = QtWidgets.QMessageBox()
-                        msg.setWindowTitle("File Conflict")
-                        msg.setIcon(QtWidgets.QMessageBox.Question)
-                        msg.setText(f"The file '{os.path.basename(outPath)}' already exists.")
-                        msg.setInformativeText("Do you want to overwrite it?")
-                        
-                        msg.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.YesToAll | 
-                                               QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.NoToAll | 
-                                               QtWidgets.QMessageBox.Cancel)
-                        msg.setDefaultButton(QtWidgets.QMessageBox.No)
-                        
-                        ret = msg.exec_()
-                        
-                        if ret == QtWidgets.QMessageBox.YesToAll:
-                            overwriteAll = True
-                        elif ret == QtWidgets.QMessageBox.NoToAll:
-                            skipAll = True
-                            continue
-                        elif ret == QtWidgets.QMessageBox.No:
-                            continue
-                        elif ret == QtWidgets.QMessageBox.Cancel:
-                            FreeCAD.Console.PrintMessage("Export process cancelled by user.\n")
-                            return
-
-                # Execute Export based on required engine
-                exporter = ImportGui if route["engine"] == "ImportGui" else Mesh
-                exporter.export([obj], outPath)
-                exportedFiles.append(outPath)
+    errors = []
+    for entry, paths in plan:
+        objectExports = {}
+        for fmt, outPath in paths.items():
+            if outPath in kept:
+                # The kept file can still be sent to the slicer
+                objectExports[fmt] = outPath
+                FreeCAD.Console.PrintWarning(f"Not exported, the existing file was kept: {outPath}\n")
+                continue
+            try:
+                writeSafely(outPath, lambda path: exportFile(entry["obj"], fmt, path))
                 objectExports[fmt] = outPath
                 FreeCAD.Console.PrintMessage(f"Exported [{fmt}]: {outPath}\n")
+            except Exception as e:
+                errors.append(f"{entry['label']} [{fmt}]: {str(e)}")
 
-            if objectExports:
-                exportedFilesByObject.append(objectExports)
+        if objectExports:
+            exportedFilesByObject.append(objectExports)
 
-        # Launch Slicer(s)
-        if dialog.finalLaunchState and exportedFiles:
-            slicerFiles = getSlicerFiles(exportedFilesByObject)
-            
-            if slicerFiles:
-                if os.path.exists(dialog.finalSlicerPath):
-                    subprocess.Popen([dialog.finalSlicerPath] + slicerFiles)
-                    FreeCAD.Console.PrintMessage("Slicer 1 launched successfully.\n")
-                
-                if enableSecondSlicer and os.path.exists(dialog.finalSlicerPathTwo):
-                    time.sleep(2) # Prevent extreme CPU spikes that hang FreeCAD UI
-                    subprocess.Popen([dialog.finalSlicerPathTwo] + slicerFiles)
-                    FreeCAD.Console.PrintMessage("Slicer 2 launched successfully.\n")
-            else:
-                FreeCAD.Console.PrintError("No slicer-compatible exported files were available to launch.\n")
+    # Launch Slicer(s)
+    if dialog.slicersToLaunch:
+        slicerFiles = getSlicerFiles(exportedFilesByObject)
+        if slicerFiles:
+            errors += launchSlicers(dialog.slicersToLaunch, slicerFiles)
+        else:
+            errors.append("There was no file suitable for the slicer, so it was not launched.")
 
-    except Exception as e:
-        FreeCAD.Console.PrintError(f"Critical failure during export: {str(e)}\n")
-        QtWidgets.QMessageBox.critical(None, "Export Error", f"An error occurred during export:\n{str(e)}")
+    if errors:
+        for error in errors:
+            FreeCAD.Console.PrintError(f"{error}\n")
+        QtWidgets.QMessageBox.critical(None, "Export Error", "Some steps failed:\n\n" + "\n".join(errors))
 
 # Execute the workflow
 exportObjects()

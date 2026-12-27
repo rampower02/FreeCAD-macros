@@ -1,6 +1,10 @@
 # FreeCAD-macros
 Automations (macros) vibe coded for FreeCAD. they are of help mainly for 3D printing.
 
-This is a work in progress repo: I previously vibe coded 3 automations, 2 which were finished and 1 that was still a work in progress. 
-The unfinished macro is the reason I didn't commit to this repo sooner, and boy was I wrong! 
-I had a problem with FreeCAD's addons installer and in solving that I deleted all the macros. Found 2 of the 3. I will commit both of them, but mind that imageWizard.FCmacro (name to be modified) isn't finished and works only in certain scenarios.
+## Macros
+
+- **setupMacro.FCmacro**: creates the folder structure of a new project and saves the document in it.
+- **exportMacro.FCmacro**: exports to STEP, STL and 3MF (more formats can be enabled at the top of the file) and opens the 3MF files in one or two slicers, that can be enabled individually. It always shows the list of what can be exported: the selected objects, the visible ones or all of them, with or without those referenced from other documents. Your choices are remembered.
+- **imageWizard.FCmacro**: takes screenshots of a single object, of all the visible objects, or of every object of the document, hidden ones too. Each object gets its own picture, plus one of all the visible ones together.
+
+Exported files and images go in the subfolders created by setupMacro (`STEP files`, `STL file`, `3mf`, `Images`), next to `FreeCAD models`. Small differences in the folder names are recognised, and the window shows the destination before anything is saved. Existing files are never replaced without asking. The document has to be saved first.
