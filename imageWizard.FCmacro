@@ -6,6 +6,7 @@ import tempfile
 import time
 import re
 import math
+import xml.etree.ElementTree as ElementTree
 
 try:
     from PySide6 import QtWidgets, QtCore, QtGui
@@ -16,12 +17,15 @@ except ImportError:
 # USER CONFIGURATION
 # ====================
 # Shown in the window title, to be sure FreeCAD is running the latest file
-macroVersion = "2026.12.27"
+macroVersion = "2026.12.27b"
 
 defaultFitAll = True
 defaultTransparentBg = False
 defaultBatchMode = True
 defaultCaptureScene = True    # Auto-capture also takes one picture of everything that is currently visible
+defaultHideNaviCube = True    # Leave the navigation (pose) cube out of the images
+defaultWriteName = False      # Write the name of the object in the image
+defaultImageSize = 3840       # Longest side of the images, in pixels: 1920, 3840 (4K) or 7680 (8K)
 hideAssemblyJoints = True     # Hides Joints, Datums, and CoordinateSystems for cleaner screenshots
 
 # Name of the subfolder of the project where screenshots are saved. It is created if it does not exist.
@@ -259,6 +263,17 @@ def savePreferences(yawValue, pitchValue, rollValue, prefix="cam"):
     param.SetFloat(prefix + "Pitch", pitchValue)
     param.SetFloat(prefix + "Roll", rollValue)
 
+def getImagePreferences():
+    param = FreeCAD.ParamGet(prefPath)
+    return (param.GetBool("hideNaviCube", defaultHideNaviCube), param.GetBool("writeName", defaultWriteName),
+            param.GetInt("imageSize", defaultImageSize))
+
+def saveImagePreferences(hideNaviCube, writeName, imageSize):
+    param = FreeCAD.ParamGet(prefPath)
+    param.SetBool("hideNaviCube", hideNaviCube)
+    param.SetBool("writeName", writeName)
+    param.SetInt("imageSize", imageSize)
+
 def sanitizeFileName(nameStr):
     """Removes illegal OS characters but preserves spaces and original case."""
     cleanName = re.sub(r'[\\/*?:"<>|]', "", nameStr)
@@ -282,32 +297,11 @@ def getMdiArea():
         return childElement
     return None
 
-# PySide drops the table of a ZoomableView as soon as its Python parents are forgotten: keep them here
-sheetViewReferences = []
-
-def getSheetTable(subWindow):
-    """
-    Return the cell table of a spreadsheet sub-window, or None for other windows.
-    Older FreeCAD versions put the table directly in the window, newer ones
-    embed it in the graphics scene of a "ZoomableView".
-    """
-    if not subWindow or not subWindow.widget():
-        return None
-    for table in subWindow.widget().findChildren(QtWidgets.QTableView):
-        if "SheetTableView" in table.metaObject().className():
-            return table
-    for view in subWindow.widget().findChildren(QtWidgets.QGraphicsView):
-        if "ZoomableView" in view.metaObject().className() and view.scene():
-            scene = view.scene()
-            for item in scene.items():
-                table = item.widget() if isinstance(item, QtWidgets.QGraphicsProxyWidget) else None
-                if isinstance(table, QtWidgets.QTableView):
-                    sheetViewReferences[:] = [view, scene, item, table]
-                    return table
-    return None
-
 def isSpreadsheetSubWindow(subWindow):
-    return getSheetTable(subWindow) is not None
+    if not subWindow or not subWindow.widget():
+        return False
+    return any(name in child.metaObject().className() for child in subWindow.widget().findChildren(QtWidgets.QWidget)
+               for name in ("ZoomableView", "SheetTableView"))
 
 def windowBelongsTo(subWindow, obj):
     """True if the window title is the label (or name) of obj: "Label", "Label[*]" or "Label : 1[*]"."""
@@ -553,7 +547,7 @@ class ImageWizardDialog(QtWidgets.QDialog):
         lineDivider.setFrameShadow(QtWidgets.QFrame.Sunken)
         optLayout.addWidget(lineDivider)
         
-        self.chkFit = QtWidgets.QCheckBox("Auto 'Fit All' before capture")
+        self.chkFit = QtWidgets.QCheckBox("Zoom on the object (Auto 'Fit All')")
         self.chkFit.setChecked(defaultFitAll)
         optLayout.addWidget(self.chkFit)
         
@@ -561,6 +555,24 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.chkTransp.setChecked(defaultTransparentBg)
         optLayout.addWidget(self.chkTransp)
         
+        hideNaviCube, writeName, imageSize = getImagePreferences()
+        self.chkHideCube = QtWidgets.QCheckBox("Hide the pose cube (top right corner)")
+        self.chkHideCube.setChecked(hideNaviCube)
+        optLayout.addWidget(self.chkHideCube)
+
+        self.chkName = QtWidgets.QCheckBox("Write the name of the object in the image")
+        self.chkName.setChecked(writeName)
+        optLayout.addWidget(self.chkName)
+
+        sizeLayout = QtWidgets.QHBoxLayout()
+        sizeLayout.addWidget(QtWidgets.QLabel("Image size (longest side):"))
+        self.comboSize = QtWidgets.QComboBox()
+        for text, pixels in (("Full HD (1920 pixels)", 1920), ("4K (3840 pixels)", 3840), ("8K (7680 pixels, slower)", 7680)):
+            self.comboSize.addItem(text, pixels)
+        self.comboSize.setCurrentIndex(max(0, self.comboSize.findData(imageSize)))
+        sizeLayout.addWidget(self.comboSize)
+        optLayout.addLayout(sizeLayout)
+
         optGroup.setLayout(optLayout)
         mainLayout.addWidget(optGroup)
 
@@ -626,172 +638,438 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.spinRoll.setValue(rollVal)
         self.applyCamera()
 
-def getObjectBoundBox(targetObj):
-    """Return a combined bound box for objects that expose shape geometry."""
-    candidateObjects = [targetObj]
-    if hasattr(targetObj, "LinkedObject") and targetObj.LinkedObject is not None:
-        candidateObjects.append(targetObj.LinkedObject)
-    if hasattr(targetObj, "OutListRecursive"):
-        candidateObjects.extend(targetObj.OutListRecursive)
+# ------------------------------------------
+# CAMERA AND PICTURE
+# ------------------------------------------
+def readCameraFields(cameraText):
+    def numbers(field):
+        match = re.search(rf"\b{field}\s+([-+.\deE \t]+)", cameraText)
+        return [float(value) for value in match.group(1).split()] if match else None
+    return numbers
 
-    combinedBox = None
-    for candidateObj in candidateObjects:
-        if not hasattr(candidateObj, "Shape"):
-            continue
-        shapeObj = candidateObj.Shape
-        if not shapeObj or shapeObj.isNull():
-            continue
+def replaceCameraField(cameraText, field, values):
+    return re.sub(rf"(\b{field}\s+)[-+.\deE \t]+", lambda match: match.group(1) + " ".join(f"{value:.9g}" for value in values), cameraText)
 
-        shapeBox = shapeObj.BoundBox
-        if shapeBox.XLength <= 0 and shapeBox.YLength <= 0 and shapeBox.ZLength <= 0:
-            continue
+def findDrawnRect(activeView, width, height):
+    """Rectangle, in pixels, that contains everything that is drawn. None if the picture is empty."""
+    with tempfile.TemporaryDirectory(prefix="imageWizard_") as tempDir:
+        probePath = os.path.join(tempDir, "probe.png")
+        activeView.saveImage(probePath, width, height, "Transparent")
+        image = QtGui.QImage(probePath)
+    if image.isNull():
+        return None
+    mask = QtGui.QBitmap.fromImage(image.createAlphaMask(QtCore.Qt.ThresholdDither))
+    # In a QBitmap the drawn pixels are the ones set to color1
+    rect = QtGui.QRegion(mask).boundingRect()
+    return None if rect.isEmpty() else rect
 
-        if combinedBox is None:
-            combinedBox = FreeCAD.BoundBox(
-                shapeBox.XMin, shapeBox.YMin, shapeBox.ZMin,
-                shapeBox.XMax, shapeBox.YMax, shapeBox.ZMax
-            )
+def getCameraAxes(numbers):
+    """Rotation, and right, up and backwards directions of the camera."""
+    orientation = numbers("orientation")
+    rotation = FreeCAD.Rotation(FreeCAD.Vector(*orientation[:3]), math.degrees(orientation[3]))
+    return [rotation.multVec(FreeCAD.Vector(*axis)) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+
+def turnCamera(activeView, rotation):
+    """
+    Turn the camera around the point it looks at. Unlike setCameraOrientation, which is
+    animated, this is immediate: a picture taken right after it is already correct.
+    """
+    cameraText = activeView.getCamera()
+    numbers = readCameraFields(cameraText)
+    distance = numbers("focalDistance")[0]
+    center = FreeCAD.Vector(*numbers("position")) - getCameraAxes(numbers)[2] * distance
+    position = center + rotation.multVec(FreeCAD.Vector(0, 0, 1)) * distance
+    cameraText = replaceCameraField(cameraText, "orientation", list(rotation.Axis) + [rotation.Angle])
+    activeView.setCamera(replaceCameraField(cameraText, "position", list(position)))
+    FreeCADGui.updateGui()
+
+def zoomOnContent(activeView, imageSize, topMargin):
+    """
+    Move the camera (never turning it) so that what is drawn fills the picture, whatever
+    the shape of the FreeCAD window is: take a small test picture, look where the content
+    is, correct the camera, and repeat until it is right. The pose cube has to be hidden.
+    Returns the size of the picture to take and the part of it to keep (None = all).
+    """
+    margin = 0.04
+    probe = 600
+    activeView.fitAll()
+    FreeCADGui.updateGui()
+    if "PerspectiveCamera" in activeView.getCamera():
+        return cropOnContent(activeView, imageSize, margin, topMargin, probe)
+
+    def getSize(aspect, longSide):
+        return (longSide, round(longSide / aspect)) if aspect >= 1 else (round(longSide * aspect), longSide)
+
+    aspect = 1.0
+    for _ in range(12):
+        probeWidth, probeHeight = getSize(aspect, probe)
+        rect = findDrawnRect(activeView, probeWidth, probeHeight)
+        if rect is None:
+            break
+        cameraText = activeView.getCamera()
+        numbers = readCameraFields(cameraText)
+        # Size of what the camera sees along the shortest side of the picture
+        visible = numbers("height")[0]
+        unit = visible / min(probeWidth, probeHeight)
+        width, height = rect.width() * unit, rect.height() * unit
+        moveRight = (rect.left() + rect.width() / 2 - probeWidth / 2) * unit
+        moveUp = (probeHeight / 2 - rect.top() - rect.height() / 2) * unit
+
+        isCut = rect.left() <= 0 or rect.top() <= 0 or rect.right() >= probeWidth - 1 or rect.bottom() >= probeHeight - 1
+        if isCut:
+            # Something continues outside of the picture: look from further away
+            needed = visible * 1.5
         else:
-            combinedBox.add(shapeBox)
+            newAspect = max(0.5, min(width / height, 2.4))
+            if abs(newAspect / aspect - 1) < 0.02:
+                newAspect = aspect
+            fullHeight = max(height / (1 - margin - topMargin), width / (1 - 2 * margin) / newAspect)
+            needed = fullHeight * min(newAspect, 1.0)
+            moveUp += fullHeight * (topMargin - margin) / 2
+            tolerance = 0.01 * fullHeight
+            if newAspect == aspect and abs(needed / visible - 1) < 0.01 and abs(moveRight) < tolerance and abs(moveUp) < tolerance:
+                break
+            aspect = newAspect
 
-    return combinedBox
+        right, up, _ = getCameraAxes(numbers)
+        position = FreeCAD.Vector(*numbers("position")) + right * moveRight + up * moveUp
+        cameraText = replaceCameraField(cameraText, "height", [needed])
+        activeView.setCamera(replaceCameraField(cameraText, "position", list(position)))
+        FreeCADGui.updateGui()
 
-def getCanvasSizeFromObjectBoundingBox(targetObj, activeView):
-    if not targetObj:
-        return activeView.getSize()
+    return getSize(aspect, imageSize), None
 
-    boundBox = getObjectBoundBox(targetObj)
-    if not boundBox:
-        return activeView.getSize()
+def cropOnContent(activeView, imageSize, margin, topMargin, probe):
+    """
+    The same as zoomOnContent for a perspective camera: moving it closer would deform the
+    objects, so take a larger picture and keep only the part with the content.
+    """
+    left = top = 0.0
+    width = height = 1.0
+    for _ in range(8):
+        rect = findDrawnRect(activeView, probe, probe)
+        if rect is None:
+            break
+        fullWidth = rect.width() / (1 - 2 * margin)
+        fullHeight = max(rect.height() / (1 - margin - topMargin), fullWidth / 2.4)
+        fullWidth = max(fullWidth, fullHeight / 2)
+        left = (rect.left() + rect.width() / 2 - fullWidth / 2) / probe
+        top = (rect.top() + rect.height() / 2 - fullHeight * (0.5 + (topMargin - margin) / 2)) / probe
+        width, height = fullWidth / probe, fullHeight / probe
+        if left >= 0 and top >= 0 and left + width <= 1 and top + height <= 1:
+            break
+        # There is no room around the content: look from further away
+        cameraText = activeView.getCamera()
+        numbers = readCameraFields(cameraText)
+        step = numbers("focalDistance")[0] * 0.2
+        position = FreeCAD.Vector(*numbers("position")) + getCameraAxes(numbers)[2] * step
+        for field in ("nearDistance", "farDistance", "focalDistance"):
+            cameraText = replaceCameraField(cameraText, field, [numbers(field)[0] + step])
+        activeView.setCamera(replaceCameraField(cameraText, "position", list(position)))
+        FreeCADGui.updateGui()
 
-    xLength = max(boundBox.XLength, 0)
-    yLength = max(boundBox.YLength, 0)
-    zLength = max(boundBox.ZLength, 0)
+    side = min(round(imageSize / max(width, height)), max(imageSize, 8192))
+    return (side, side), QtCore.QRectF(left, top, width, height)
 
-    baseDiagonal = math.sqrt((xLength ** 2) + (yLength ** 2))
-    verticalDiagonal = max(
-        math.sqrt((xLength ** 2) + (zLength ** 2)),
-        math.sqrt((yLength ** 2) + (zLength ** 2))
-    )
+def drawName(painter, text, area):
+    """Write text in the middle of area, readable on any background."""
+    font = QtGui.QFont(painter.font())
+    font.setBold(True)
+    font.setPixelSize(max(8, int(area.height() * 0.6)))
+    path = QtGui.QPainterPath()
+    path.addText(0, 0, font, text)
+    bounds = path.boundingRect()
+    scale = min(1.0, area.width() / max(bounds.width(), 1))
+    painter.save()
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    painter.translate(area.center())
+    painter.scale(scale, scale)
+    painter.translate(-bounds.center())
+    outline = QtGui.QPen(QtGui.QColor("white"), font.pixelSize() / 7)
+    outline.setJoinStyle(QtCore.Qt.RoundJoin)
+    painter.strokePath(path, outline)
+    painter.fillPath(path, QtGui.QColor("black"))
+    painter.restore()
 
-    if baseDiagonal <= 0 or verticalDiagonal <= 0:
-        return activeView.getSize()
-
-    aspectRatio = baseDiagonal / verticalDiagonal
-    aspectRatio = max(0.45, min(aspectRatio, 2.4))
-
-    longSidePixels = 1800
-    if aspectRatio >= 1:
-        imageWidth = longSidePixels
-        imageHeight = int(longSidePixels / aspectRatio)
-    else:
-        imageHeight = longSidePixels
-        imageWidth = int(longSidePixels * aspectRatio)
-
-    return max(imageWidth, 700), max(imageHeight, 700)
-
-def takeScreenshot(activeView, filePath, fitAll, isTransparent, targetObj=None):
-    if fitAll:
-        activeView.fitAll()
-        
+def takeScreenshot(activeView, filePath, options, name):
     FreeCADGui.Selection.clearSelection()
     QtGui.QCursor.setPos(0, 0)
-                
+    flushGui()
+    time.sleep(0.1)
     FreeCADGui.updateGui()
-    time.sleep(0.15) 
-    FreeCADGui.updateGui()
 
-    viewSize = getCanvasSizeFromObjectBoundingBox(targetObj, activeView)
-    bgType = "Transparent" if isTransparent else "Current"
-    activeView.saveImage(filePath, viewSize[0], viewSize[1], bgType)
+    nameHeight = 0.09 if options["writeName"] else 0.04
+    if options["fitAll"]:
+        (width, height), crop = zoomOnContent(activeView, options["imageSize"], nameHeight)
+    else:
+        crop = None
+        viewWidth, viewHeight = activeView.getSize()
+        factor = options["imageSize"] / max(viewWidth, viewHeight)
+        width, height = round(viewWidth * factor), round(viewHeight * factor)
 
-def getUsedSheetSize(sheet):
-    """Number of rows and columns, counted from A1, that contain something."""
-    maxRow, maxCol = 0, 0
-    for propertyName in sheet.PropertiesList:
-        # Strict regex: 1-2 uppercase letters followed by digits only
-        cellMatch = re.match(r'^([A-Z]{1,2})(\d+)$', propertyName)
-        if cellMatch:
-            colNum = 0
-            for char in cellMatch.group(1):
-                colNum = colNum * 26 + (ord(char) - ord('A')) + 1
-            maxRow = max(maxRow, int(cellMatch.group(2)))
-            maxCol = max(maxCol, colNum)
-    # Hard limits: prevent Qt QPixmap out-of-memory crashes
-    return min(maxRow or 5, 800), min(maxCol or 5, 50)
+    if not options["hideCube"]:
+        if crop:
+            # Cropping would cut the cube away
+            crop = None
+            width = height = options["imageSize"]
+        setNaviCube(True)
+        FreeCADGui.updateGui()
+    try:
+        background = "Transparent" if options["transparent"] else "Current"
+        # A weak graphics card may refuse the largest sizes: try again with a smaller one
+        for divider in (1, 2, 4):
+            activeView.saveImage(filePath, width // divider, height // divider, background)
+            image = loadImage(filePath)
+            if not image.isNull():
+                break
+        else:
+            raise RuntimeError("the picture could not be created")
+        if divider > 1:
+            FreeCAD.Console.PrintWarning(f"{name}: saved at {image.width()} x {image.height()}, because the graphics card cannot create a larger image.\n")
+    finally:
+        setNaviCube(False)
 
+    if crop:
+        image = image.copy(QtCore.QRect(round(crop.x() * image.width()), round(crop.y() * image.height()),
+                                        round(crop.width() * image.width()), round(crop.height() * image.height())).intersected(image.rect()))
+    if options["writeName"]:
+        image = image.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+        painter = QtGui.QPainter(image)
+        drawName(painter, name, QtCore.QRectF(image.width() * 0.03, 0, image.width() * 0.94, image.height() * nameHeight))
+        painter.end()
+    if crop or options["writeName"]:
+        if not image.save(filePath, "PNG"):
+            raise RuntimeError("the picture could not be written")
+
+def loadImage(filePath):
+    if hasattr(QtGui.QImageReader, "setAllocationLimit"):
+        QtGui.QImageReader.setAllocationLimit(0) # Qt refuses to read very large images by default
+    return QtGui.QImage(filePath)
+
+viewPrefPath = "User parameter:BaseApp/Preferences/View"
+
+def setNaviCube(state):
+    FreeCAD.ParamGet(viewPrefPath).SetBool("ShowNaviCube", state)
+
+# ------------------------------------------
+# APPEARANCE
+# ------------------------------------------
+class AppearanceKeeper:
+    """Changes the look of some objects and puts everything back afterwards."""
+    propertyNames = ("Transparency", "ShapeAppearance", "LineWidth", "PointSize")
+
+    def __init__(self):
+        self.saved = []
+
+    def getDrawnObjects(self, obj):
+        """obj, its features, and what it links to (possibly in another document)."""
+        found, stack = [], [obj]
+        while stack:
+            current = stack.pop()
+            if current is None or current in found:
+                continue
+            found.append(current)
+            if isLink(current):
+                stack.append(getattr(current, "LinkedObject", None))
+            elif current.TypeId == "PartDesign::Body" or isContainer(current):
+                stack.extend(getContainerChildren(current))
+        return found
+
+    def change(self, obj, opaque, lineFactor):
+        # Save everything first: a Body passes its changes on to its features
+        added = []
+        for drawn in self.getDrawnObjects(obj):
+            viewObject = drawn.ViewObject
+            if not viewObject or any(viewObject == entry[0] for entry in self.saved):
+                continue
+            available = [name for name in self.propertyNames if name in viewObject.PropertiesList]
+            added.append((viewObject, {name: getattr(viewObject, name) for name in available}))
+            self.saved.append(added[-1])
+
+        for viewObject, available in added:
+            for name in ("LineWidth", "PointSize"):
+                if name in available:
+                    setattr(viewObject, name, available[name] * lineFactor)
+            if opaque:
+                if "Transparency" in available and viewObject.Transparency != 0:
+                    viewObject.Transparency = 0
+                # Single faces can be transparent too
+                materials = list(viewObject.ShapeAppearance) if "ShapeAppearance" in available else []
+                if any(material.Transparency > 0 for material in materials):
+                    for material in materials:
+                        material.Transparency = 0.0
+                    viewObject.ShapeAppearance = materials
+
+    def restore(self):
+        for viewObject, values in self.saved:
+            for name in self.propertyNames:
+                if name in values:
+                    try:
+                        setattr(viewObject, name, values[name])
+                    except Exception as error:
+                        FreeCAD.Console.PrintWarning(f"Could not restore {name}: {error}\n")
+        self.saved = []
+
+# ------------------------------------------
+# SPREADSHEETS
+# ------------------------------------------
 def flushGui():
     FreeCADGui.updateGui()
     QtWidgets.QApplication.processEvents()
 
-def captureSpreadsheet(actualSheet, filePath, currentMdiArea):
-    """
-    Opens the spreadsheet (if not already open), grows its table so that every
-    used cell is visible, saves a picture of it and puts everything back.
-    Returns True on success, False on failure.
-    """
-    if not currentMdiArea:
-        return False
+def getColumnName(index):
+    """0 -> A, 25 -> Z, 26 -> AA"""
+    name = ""
+    index += 1
+    while index > 0:
+        index, rest = divmod(index - 1, 26)
+        name = chr(ord("A") + rest) + name
+    return name
 
-    def findSheetWindow():
-        for subWindow in currentMdiArea.subWindowList():
-            if windowBelongsTo(subWindow, actualSheet) and isSpreadsheetSubWindow(subWindow):
-                return subWindow
+def splitCellName(cellName):
+    match = re.match(r"^([A-Z]{1,2})(\d+)$", cellName)
+    if not match:
         return None
+    column = 0
+    for char in match.group(1):
+        column = column * 26 + ord(char) - ord("A") + 1
+    return int(match.group(2)) - 1, column - 1
 
-    sheetWindow = findSheetWindow()
-    wasSpreadsheetAlreadyOpen = sheetWindow is not None
-    if not wasSpreadsheetAlreadyOpen:
-        FreeCADGui.getDocument(actualSheet.Document.Name).setEdit(actualSheet.Name)
-        deadlineTime = time.time() + 2.0
-        while sheetWindow is None and time.time() < deadlineTime:
-            flushGui()
-            sheetWindow = findSheetWindow()
-            time.sleep(0.05)
-        if sheetWindow is None:
-            return False
+def getSheetCells(sheet):
+    """{(row, column): (rowSpan, columnSpan)} of every cell that has a content or a style."""
+    cells = {}
+    for node in ElementTree.fromstring(sheet.cells.Content).iter("Cell"):
+        place = splitCellName(node.get("address", ""))
+        if place:
+            cells[place] = (int(node.get("rowSpan", 1)), int(node.get("colSpan", 1)))
+    return cells
 
-    activateSubWindow(currentMdiArea, sheetWindow)
-    flushGui()
-    table = getSheetTable(sheetWindow)
-    usedRows, usedCols = getUsedSheetSize(actualSheet)
-
-    originalSize = table.size()
-    originalMinSize = table.minimumSize()
-    originalMaxSize = table.maximumSize()
-    horizontalBar, verticalBar = table.horizontalScrollBar(), table.verticalScrollBar()
-    originalScroll = horizontalBar.value(), verticalBar.value()
-    originalPolicies = table.horizontalScrollBarPolicy(), table.verticalScrollBarPolicy()
-    originalCell = table.currentIndex()
+def getCellText(sheet, cellName):
+    """The text that FreeCAD shows in a cell."""
     try:
-        # No scrollbars and no cell highlighted in the picture
-        table.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        table.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        table.clearSelection()
-        table.setCurrentIndex(QtCore.QModelIndex())
+        value = sheet.get(cellName)
+    except Exception:
+        return sheet.getContents(cellName).lstrip("'")
+    if isinstance(value, str) and value.startswith("ERR:"):
+        return sheet.getContents(cellName) # A formula with an error: FreeCAD shows the formula
+    decimals = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
+    locale = QtCore.QLocale()
+    displayUnit = sheet.getDisplayUnit(cellName)
+    if displayUnit:
+        number = value.getValueAs(displayUnit).Value if hasattr(value, "getValueAs") else float(value) / FreeCAD.Units.Quantity(f"1 {displayUnit}").Value
+        return f"{locale.toString(float(number), 'f', decimals)} {displayUnit}"
+    if hasattr(value, "UserString"):
+        return value.UserString
+    if isinstance(value, float):
+        return locale.toString(value, "f", decimals)
+    return str(value)
 
-        frame = 2 * table.frameWidth()
-        width = table.verticalHeader().width() + frame + sum(table.columnWidth(c) for c in range(usedCols))
-        height = table.horizontalHeader().height() + frame + sum(table.rowHeight(r) for r in range(usedRows))
-        table.setFixedSize(width, height)
-        horizontalBar.setValue(0)
-        verticalBar.setValue(0)
-        saved = table.grab().save(filePath, "PNG")
+def captureSpreadsheet(sheet, filePath, title=None):
+    """
+    Draw the used cells of a spreadsheet from its data. No window has to be open, so this
+    does not depend on the version of FreeCAD, on its theme or on the layout of the panels.
+    """
+    cells = getSheetCells(sheet)
+    if not cells:
+        raise RuntimeError("the spreadsheet is empty")
+    rowCount = min(max(row + span[0] for (row, _), span in cells.items()), 2000)
+    columnCount = min(max(column + span[1] for (_, column), span in cells.items()), 200)
+    headerWidth, headerHeight = 50, 28
+    titleHeight = 44 if title else 0
+
+    lefts, tops = [headerWidth], [headerHeight + titleHeight]
+    for column in range(columnCount):
+        lefts.append(lefts[-1] + sheet.getColumnWidth(getColumnName(column)))
+    for row in range(rowCount):
+        tops.append(tops[-1] + sheet.getRowHeight(str(row + 1)))
+    width, height = lefts[-1] + 1, tops[-1] + 1
+
+    # Three times the size on screen, but within what other programs can open
+    scale = min(3.0, 16000 / width, 16000 / height, math.sqrt(1.2e8 / (width * height)))
+    image = QtGui.QImage(max(1, int(width * scale)), max(1, int(height * scale)), QtGui.QImage.Format_RGB32)
+    if image.isNull():
+        raise RuntimeError("the spreadsheet is too large")
+    image.fill(QtGui.QColor("white"))
+    painter = QtGui.QPainter(image)
+    try:
+        painter.setRenderHint(QtGui.QPainter.TextAntialiasing)
+        painter.scale(scale, scale)
+        baseFont = QtGui.QFont(QtWidgets.QApplication.font())
+        baseFont.setPixelSize(13)
+        painter.setFont(baseFont)
+        if title:
+            drawName(painter, title, QtCore.QRectF(4, 0, width - 8, titleHeight))
+
+        grid = QtGui.QPen(QtGui.QColor("#c8c8c8"), 1)
+        def drawHeader(rect, text):
+            painter.fillRect(rect, QtGui.QColor("#ececec"))
+            painter.setPen(grid)
+            painter.drawRect(rect)
+            painter.setPen(QtGui.QColor("black"))
+            painter.drawText(rect, int(QtCore.Qt.AlignCenter), text)
+        drawHeader(QtCore.QRectF(0, titleHeight, headerWidth, headerHeight), "")
+        for column in range(columnCount):
+            drawHeader(QtCore.QRectF(lefts[column], titleHeight, lefts[column + 1] - lefts[column], headerHeight), getColumnName(column))
+        for row in range(rowCount):
+            drawHeader(QtCore.QRectF(0, tops[row], headerWidth, tops[row + 1] - tops[row]), str(row + 1))
+
+        covered = set()
+        for (row, column), (rowSpan, columnSpan) in cells.items():
+            covered.update((r, c) for r in range(row, row + rowSpan) for c in range(column, column + columnSpan) if (r, c) != (row, column))
+        for row in range(rowCount):
+            for column in range(columnCount):
+                if (row, column) in covered:
+                    continue
+                rowSpan, columnSpan = cells.get((row, column), (1, 1))
+                right, bottom = lefts[min(column + columnSpan, columnCount)], tops[min(row + rowSpan, rowCount)]
+                rect = QtCore.QRectF(lefts[column], tops[row], right - lefts[column], bottom - tops[row])
+                if (row, column) in cells:
+                    drawCell(painter, sheet, f"{getColumnName(column)}{row + 1}", rect, baseFont)
+                painter.setPen(grid)
+                painter.drawRect(rect)
     finally:
-        table.setMinimumSize(originalMinSize)
-        table.setMaximumSize(originalMaxSize)
-        table.resize(originalSize)
-        table.setHorizontalScrollBarPolicy(originalPolicies[0])
-        table.setVerticalScrollBarPolicy(originalPolicies[1])
-        table.setCurrentIndex(originalCell)
-        horizontalBar.setValue(originalScroll[0])
-        verticalBar.setValue(originalScroll[1])
+        painter.end()
+    if not image.save(filePath, "PNG"):
+        raise RuntimeError("the picture could not be written")
 
-        if not wasSpreadsheetAlreadyOpen:
-            FreeCADGui.getDocument(actualSheet.Document.Name).resetEdit()
-            sheetWindow.close()
-        flushGui()
-    return saved
+def drawCell(painter, sheet, cellName, rect, baseFont):
+    background, foreground = sheet.getBackground(cellName), sheet.getForeground(cellName)
+    style, alignment = sheet.getStyle(cellName) or set(), sheet.getAlignment(cellName) or set()
+    if background:
+        painter.fillRect(rect, QtGui.QColor.fromRgbF(*background))
+    elif sheet.getAlias(cellName):
+        painter.fillRect(rect, QtGui.QColor("#feff9e")) # Same color as in FreeCAD
+    text = getCellText(sheet, cellName)
+    if not text:
+        return
+    font = QtGui.QFont(baseFont)
+    font.setBold("bold" in style)
+    font.setItalic("italic" in style)
+    font.setUnderline("underline" in style)
+
+    # Numbers go to the right, texts to the left, unless the user decided otherwise
+    isNumber = sheet.getContents(cellName)[:1] != "'" and not isinstance(getCellValue(sheet, cellName), (str, type(None)))
+    horizontal = QtCore.Qt.AlignRight if isNumber else QtCore.Qt.AlignLeft
+    for name, flag in (("left", QtCore.Qt.AlignLeft), ("center", QtCore.Qt.AlignHCenter), ("right", QtCore.Qt.AlignRight)):
+        if name in alignment:
+            horizontal = flag
+    vertical = QtCore.Qt.AlignVCenter
+    for name, flag in (("top", QtCore.Qt.AlignTop), ("bottom", QtCore.Qt.AlignBottom)):
+        if name in alignment:
+            vertical = flag
+
+    painter.save()
+    painter.setClipRect(rect)
+    painter.setFont(font)
+    painter.setPen(QtGui.QColor.fromRgbF(*foreground) if foreground else QtGui.QColor("black"))
+    painter.drawText(rect.adjusted(4, 1, -4, -1), int(horizontal | vertical), text)
+    painter.restore()
+
+def getCellValue(sheet, cellName):
+    try:
+        return sheet.get(cellName)
+    except Exception:
+        return None
 
 def isBinder(obj):
     return "Binder" in obj.TypeId
@@ -1003,6 +1281,14 @@ def runImageWizard():
     # Detect whether we were launched from a spreadsheet sub-window
     activeDoc, isSpreadsheetContext, launchedFromSheet = getActiveDocAndKind()
 
+    if FreeCADGui.ActiveDocument.getInEdit():
+        answer = QtWidgets.QMessageBox.question(FreeCADGui.getMainWindow(), "Editing In Progress",
+            "An object is being edited (a sketch, a pad...). It has to be closed before taking pictures.\n\nClose it and continue?")
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+        FreeCADGui.ActiveDocument.resetEdit()
+        flushGui()
+
     if not isSpreadsheetContext:
         activeView = FreeCADGui.ActiveDocument.ActiveView
         if not activeView:
@@ -1015,6 +1301,7 @@ def runImageWizard():
 
     savePreferences(wizardDialog.spinYaw.value(), wizardDialog.spinPitch.value(), wizardDialog.spinRoll.value(), "last")
     saveProjectRoot(activeDoc, wizardDialog.folderBox.root)
+    saveImagePreferences(wizardDialog.chkHideCube.isChecked(), wizardDialog.chkName.isChecked(), wizardDialog.comboSize.currentData())
 
     try:
         plan = planCaptures(wizardDialog, activeDoc, launchedFromSheet if isSpreadsheetContext else None)
@@ -1079,67 +1366,96 @@ def planCaptures(wizardDialog, activeDoc, launchedFromSheet):
         result.append((targetObj, label, path))
     return result
 
-def captureTarget(targetObj, filePath, activeDoc, mdiArea, fitAll, isTransp):
+def captureTarget(targetObj, label, filePath, activeDoc, mdiArea, options):
     sheet = targetObj
     while sheet is not None and getattr(sheet, "LinkedObject", None) is not None:
         sheet = sheet.LinkedObject
     if sheet is not None and "Spreadsheet" in sheet.TypeId:
-        if not captureSpreadsheet(sheet, filePath, mdiArea):
-            raise RuntimeError("the spreadsheet could not be captured")
+        captureSpreadsheet(sheet, filePath, label if options["writeName"] else None)
         return
 
-    # Only visibility is changed, and only in the document being captured
-    if targetObj is None:
-        hideClutter(activeDoc)
-    else:
-        isolateObject(targetObj)
+    appearance = AppearanceKeeper()
+    try:
+        # Lines have a fixed width in pixels: make them thicker or they would vanish in a large image
+        lineFactor = max(1.0, options["imageSize"] / 1800)
+        # Only the looks are changed, and everything is put back afterwards
+        if targetObj is None:
+            hideClutter(activeDoc)
+            for obj in activeDoc.Objects:
+                if obj.ViewObject and obj.ViewObject.Visibility:
+                    appearance.change(obj, False, lineFactor)
+        else:
+            isolateObject(targetObj)
+            linked = targetObj.getLinkedObject(True) or targetObj
+            # In a Part or an Assembly a transparent object lets the others be seen: leave it as it is
+            appearance.change(targetObj, not isContainer(linked), lineFactor)
 
-    # Flush visibility changes before switching the active view
-    flushGui()
-    time.sleep(0.1)
-    FreeCADGui.updateGui()
-
-    activateThreeDView(mdiArea, activeDoc)
-    activeView = getViewForDoc(activeDoc, mdiArea)
-    if not activeView or not hasattr(activeView, "saveImage"):
-        raise RuntimeError("the document has no 3D view open")
-    takeScreenshot(activeView, filePath, fitAll, isTransp, targetObj)
+        # Flush the changes before switching the active view
+        flushGui()
+        activateThreeDView(mdiArea, activeDoc)
+        activeView = getViewForDoc(activeDoc, mdiArea)
+        if not activeView or not hasattr(activeView, "saveImage"):
+            raise RuntimeError("the document has no 3D view open")
+        takeScreenshot(activeView, filePath, options, label)
+    finally:
+        appearance.restore()
 
 def captureAll(plan, wizardDialog, activeDoc, isSpreadsheetContext):
     mdiArea = getMdiArea()
     originalActiveSubWindow = mdiArea.activeSubWindow() if mdiArea else None
     statusBar = FreeCADGui.getMainWindow().statusBar()
-    if not isSpreadsheetContext:
-        wizardDialog.applyCamera()
+    options = {
+        "fitAll": wizardDialog.chkFit.isChecked(),
+        "transparent": wizardDialog.chkTransp.isChecked(),
+        "hideCube": wizardDialog.chkHideCube.isChecked(),
+        "writeName": wizardDialog.chkName.isChecked(),
+        "imageSize": wizardDialog.comboSize.currentData(),
+    }
 
     errors = []
-    # Snapshot visibility across ALL open documents before we touch anything
+    # Remember everything that is going to change, in ALL the open documents
     visibilityState = buildVisibilitySnapshot()
+    modifiedState = {name: FreeCADGui.getDocument(name).Modified for name in FreeCAD.listDocuments()}
+    viewPreferences = FreeCAD.ParamGet(viewPrefPath)
+    hadNaviCube = viewPreferences.GetBool("ShowNaviCube", True)
+    hadAnimations = viewPreferences.GetBool("UseNavigationAnimations", True)
+    activeView = None if isSpreadsheetContext else getViewForDoc(activeDoc, mdiArea)
+    originalCamera = activeView.getCamera() if hasattr(activeView, "getCamera") else None
     try:
+        # Animated camera movements would still be going on while the picture is taken
+        viewPreferences.SetBool("UseNavigationAnimations", False)
+        setNaviCube(False)
+        if originalCamera:
+            turnCamera(activeView, FreeCAD.Rotation(wizardDialog.spinYaw.value(), wizardDialog.spinPitch.value(), wizardDialog.spinRoll.value()))
+        chosenCamera = activeView.getCamera() if originalCamera else None
         for targetObj, label, filePath in plan:
             statusBar.showMessage(f"Image Wizard: Capturing {label}...")
             try:
-                writeSafely(filePath, lambda path: captureTarget(
-                    targetObj, path, activeDoc, mdiArea,
-                    wizardDialog.chkFit.isChecked(), wizardDialog.chkTransp.isChecked()))
+                if chosenCamera:
+                    activeView.setCamera(chosenCamera)
+                writeSafely(filePath, lambda path: captureTarget(targetObj, label, path, activeDoc, mdiArea, options))
                 FreeCAD.Console.PrintMessage(f"Saved Image: {filePath}\n")
             except Exception as captureError:
                 errors.append(f"{label}: {captureError}")
                 FreeCAD.Console.PrintError(f"Could not capture {label}: {captureError}\n")
     finally:
         restoreVisibilitySnapshot(visibilityState)
+        setNaviCube(hadNaviCube)
         FreeCADGui.Selection.clearSelection()
         statusBar.showMessage(f"Image Wizard: {len(plan) - len(errors)} of {len(plan)} images saved in {os.path.dirname(plan[0][2])}", 15000)
         if mdiArea and originalActiveSubWindow:
             activateSubWindow(mdiArea, originalActiveSubWindow)
-        # Switch back to the originally active document
+        # Switch back to the originally active document, seen as it was before
         try:
             FreeCAD.setActiveDocument(activeDoc.Name)
-            if len(plan) > 1:
-                FreeCADGui.ActiveDocument.ActiveView.fitAll()
+            if originalCamera:
+                activeView.setCamera(originalCamera)
         except Exception:
             pass
-        FreeCADGui.updateGui()
+        viewPreferences.SetBool("UseNavigationAnimations", hadAnimations)
+        flushGui()
+        for name, state in modifiedState.items():
+            FreeCADGui.getDocument(name).Modified = state
 
     if errors:
         QtWidgets.QMessageBox.warning(None, "Capture Failed", "These images could not be saved:\n\n" + "\n".join(errors))
