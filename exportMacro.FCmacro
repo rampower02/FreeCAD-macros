@@ -22,7 +22,7 @@ except ImportError:
 # USER CONFIGURATION: EXPORT SETTINGS
 # ==========================================
 # Shown in the window title, to be sure FreeCAD is running the latest file
-macroVersion = "2026.12.27c"
+macroVersion = "2026.12.27d"
 
 # Choose which file formats to export automatically.
 # Comment out (#) the ones you do not need.
@@ -603,6 +603,9 @@ class ExportWizardDialog(QtWidgets.QDialog):
     def fitHeight(self):
         # Wrapped texts make Qt underestimate the height: ask for the one that really fits
         layout = self.layout()
+        # The groups first: the window does not know yet that something in them was shown or hidden
+        for group in self.findChildren(QtWidgets.QGroupBox):
+            group.layout().activate()
         layout.activate()
         self.setMinimumWidth(560)
         neededHeight = max(layout.totalHeightForWidth(560), layout.totalSizeHint().height())
