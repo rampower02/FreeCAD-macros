@@ -17,12 +17,12 @@ except ImportError:
 # USER CONFIGURATION
 # ====================
 # Shown in the window title, to be sure FreeCAD is running the latest file
-macroVersion = "2026.12.27b"
+macroVersion = "2026.12.27c"
 
 defaultFitAll = True
 defaultTransparentBg = False
-defaultBatchMode = True
-defaultCaptureScene = True    # Auto-capture also takes one picture of everything that is currently visible
+defaultMode = 2               # 0 = single shot, 1 = all the parts, hidden ones too, 2 = only the visible objects
+defaultCaptureScene = True    # Modes 1 and 2 also take one picture of all the visible objects together
 defaultHideNaviCube = True    # Leave the navigation (pose) cube out of the images
 defaultWriteName = False      # Write the name of the object in the image
 defaultImageSize = 3840       # Longest side of the images, in pixels: 1920, 3840 (4K) or 7680 (8K)
@@ -267,6 +267,15 @@ def getImagePreferences():
     param = FreeCAD.ParamGet(prefPath)
     return (param.GetBool("hideNaviCube", defaultHideNaviCube), param.GetBool("writeName", defaultWriteName),
             param.GetInt("imageSize", defaultImageSize))
+
+def getCaptureMode():
+    param = FreeCAD.ParamGet(prefPath)
+    return min(max(param.GetInt("captureMode", defaultMode), 0), 2), param.GetBool("captureScene", defaultCaptureScene)
+
+def saveCaptureMode(mode, captureScene):
+    param = FreeCAD.ParamGet(prefPath)
+    param.SetInt("captureMode", mode)
+    param.SetBool("captureScene", captureScene)
 
 def saveImagePreferences(hideNaviCube, writeName, imageSize):
     param = FreeCAD.ParamGet(prefPath)
@@ -517,16 +526,16 @@ class ImageWizardDialog(QtWidgets.QDialog):
         modeLayout = QtWidgets.QHBoxLayout()
         modeLayout.addWidget(QtWidgets.QLabel("Mode:"))
         self.comboMode = QtWidgets.QComboBox()
-        self.comboMode.addItem("Single Shot (Capture current screen or selection)")
-        self.comboMode.addItem("Auto-Capture All Parts (Isolates and shoots every item in tree)")
-        self.comboMode.addItem("Visible Objects (One picture of everything not hidden)")
+        self.comboMode.addItem("Single Shot (The selected object, or the current screen)")
+        self.comboMode.addItem("All Objects (One picture each, hidden ones too)")
+        self.comboMode.addItem("Visible Objects (One picture each, hidden ones are ignored)")
 
         if isSpreadsheetContext:
             self.comboMode.setCurrentIndex(0)
             self.comboMode.setEnabled(False)
             self.comboMode.setToolTip("Batch mode is not available when a spreadsheet is active.")
-        elif defaultBatchMode:
-            self.comboMode.setCurrentIndex(1)
+        else:
+            self.comboMode.setCurrentIndex(getCaptureMode()[0])
 
         modeLayout.addWidget(self.comboMode)
         optLayout.addLayout(modeLayout)
@@ -538,8 +547,8 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.fileNameLayout.addWidget(self.lineFileName)
         optLayout.addLayout(self.fileNameLayout)
 
-        self.chkScene = QtWidgets.QCheckBox("Auto-capture: also take one picture of all the visible objects together")
-        self.chkScene.setChecked(defaultCaptureScene and not isSpreadsheetContext)
+        self.chkScene = QtWidgets.QCheckBox("Also take one picture of all the visible objects together")
+        self.chkScene.setChecked(getCaptureMode()[1])
         optLayout.addWidget(self.chkScene)
 
         lineDivider = QtWidgets.QFrame()
@@ -600,7 +609,7 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.setMinimumSize(width, max(mainLayout.totalHeightForWidth(width), mainLayout.totalSizeHint().height()))
 
     def updateUIStates(self):
-        isBatch = self.comboMode.currentIndex() == 1
+        isBatch = self.comboMode.currentIndex() != 0
         self.lineFileName.setEnabled(not isBatch)
         self.chkScene.setEnabled(isBatch)
 
@@ -1131,6 +1140,30 @@ def collectPartsAndBodies(doc):
             result.append(obj)
     return result
 
+def keepVisible(doc, objects):
+    """
+    Only the objects that can be seen: not hidden, not inside something hidden, and for
+    containers with something visible inside.
+    """
+    parents = {}
+    for container in doc.Objects:
+        if isContainer(container):
+            for child in getContainerChildren(container):
+                parents.setdefault(child.Name, []).append(container)
+
+    def isShown(obj, seen=()):
+        return (bool(obj.Visibility) and obj.Name not in seen
+                and all(isShown(parent, seen + (obj.Name,)) for parent in parents.get(obj.Name, [])))
+
+    shown = {obj.Name for obj in objects if isShown(obj)}
+
+    def hasShownContent(container, seen=()):
+        return any(child.Name in shown and child.Name not in seen
+                   and (not isContainer(child) or hasShownContent(child, seen + (container.Name,)))
+                   for child in getContainerChildren(container))
+
+    return [obj for obj in objects if obj.Name in shown and (not isContainer(obj) or hasShownContent(obj))]
+
 def buildVisibilitySnapshot():
     """Snapshot Visibility for every object in every open document."""
     snapshot = {}   # key: (docName, objName) → bool
@@ -1152,10 +1185,11 @@ def setVisible(obj, state):
     if obj.ViewObject and obj.ViewObject.Visibility != state:
         obj.ViewObject.Visibility = state
 
-def isolateObject(targetObj):
+def isolateObject(targetObj, onlyVisible=False):
     """
     Show only targetObj in its document: its content and the containers that
-    hold it stay visible, everything else is hidden.
+    hold it stay visible, everything else is hidden. With onlyVisible, what is
+    hidden inside a container stays hidden.
 
     The content of a Body (its features) must never be hidden: a Body draws its
     features, so hiding them gives a blank picture.
@@ -1176,6 +1210,8 @@ def isolateObject(targetObj):
                 if isBinder(child) or not (hasGeometry(child) or isLink(child) or isContainer(child)):
                     continue
                 if hideAssemblyJoints and isClutter(child):
+                    continue
+                if onlyVisible and not child.Visibility:
                     continue
                 keepNames.add(child.Name)
                 setVisible(child, True)
@@ -1303,6 +1339,9 @@ def runImageWizard():
     saveProjectRoot(activeDoc, wizardDialog.folderBox.root)
     saveImagePreferences(wizardDialog.chkHideCube.isChecked(), wizardDialog.chkName.isChecked(), wizardDialog.comboSize.currentData())
 
+    if not isSpreadsheetContext:
+        saveCaptureMode(wizardDialog.comboMode.currentIndex(), wizardDialog.chkScene.isChecked())
+
     try:
         plan = planCaptures(wizardDialog, activeDoc, launchedFromSheet if isSpreadsheetContext else None)
         if plan:
@@ -1322,10 +1361,14 @@ def planCaptures(wizardDialog, activeDoc, launchedFromSheet):
 
     if launchedFromSheet:
         targets = [(launchedFromSheet, customName or launchedFromSheet.Label)]
-    elif mode == 1:
-        targets = [(obj, obj.Label) for obj in collectPartsAndBodies(activeDoc) if obj.ViewObject]
+    elif mode in (1, 2):
+        objects = [obj for obj in collectPartsAndBodies(activeDoc) if obj.ViewObject]
+        if mode == 2:
+            objects = keepVisible(activeDoc, objects)
+        targets = [(obj, obj.Label) for obj in objects]
         if not targets:
-            QtWidgets.QMessageBox.warning(None, "No Parts", "No valid bodies, parts, or assemblies found in the tree for auto-capture.")
+            QtWidgets.QMessageBox.warning(None, "No Objects", "All the objects of this document are hidden." if mode == 2
+                                          else "No valid bodies, parts, or assemblies found in this document.")
             return None
         if wizardDialog.chkScene.isChecked():
             sceneName = activeDoc.Label
@@ -1334,7 +1377,7 @@ def planCaptures(wizardDialog, activeDoc, launchedFromSheet):
             # First, before anything is hidden
             targets.insert(0, (None, sceneName))
     else:
-        selection = FreeCADGui.Selection.getSelection() if mode == 0 else []
+        selection = FreeCADGui.Selection.getSelection()
         targetObj = selection[0] if selection else None
         targets = [(targetObj, customName or (targetObj.Label if targetObj else activeDoc.Label))]
 
@@ -1375,6 +1418,7 @@ def captureTarget(targetObj, label, filePath, activeDoc, mdiArea, options):
         return
 
     appearance = AppearanceKeeper()
+    visibilityState = buildVisibilitySnapshot()
     try:
         # Lines have a fixed width in pixels: make them thicker or they would vanish in a large image
         lineFactor = max(1.0, options["imageSize"] / 1800)
@@ -1385,7 +1429,7 @@ def captureTarget(targetObj, label, filePath, activeDoc, mdiArea, options):
                 if obj.ViewObject and obj.ViewObject.Visibility:
                     appearance.change(obj, False, lineFactor)
         else:
-            isolateObject(targetObj)
+            isolateObject(targetObj, options["onlyVisible"])
             linked = targetObj.getLinkedObject(True) or targetObj
             # In a Part or an Assembly a transparent object lets the others be seen: leave it as it is
             appearance.change(targetObj, not isContainer(linked), lineFactor)
@@ -1399,12 +1443,15 @@ def captureTarget(targetObj, label, filePath, activeDoc, mdiArea, options):
         takeScreenshot(activeView, filePath, options, label)
     finally:
         appearance.restore()
+        # The next picture has to start from what the user sees, not from this one
+        restoreVisibilitySnapshot(visibilityState)
 
 def captureAll(plan, wizardDialog, activeDoc, isSpreadsheetContext):
     mdiArea = getMdiArea()
     originalActiveSubWindow = mdiArea.activeSubWindow() if mdiArea else None
     statusBar = FreeCADGui.getMainWindow().statusBar()
     options = {
+        "onlyVisible": wizardDialog.comboMode.currentIndex() == 2,
         "fitAll": wizardDialog.chkFit.isChecked(),
         "transparent": wizardDialog.chkTransp.isChecked(),
         "hideCube": wizardDialog.chkHideCube.isChecked(),

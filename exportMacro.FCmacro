@@ -22,10 +22,7 @@ except ImportError:
 # USER CONFIGURATION: EXPORT SETTINGS
 # ==========================================
 # Shown in the window title, to be sure FreeCAD is running the latest file
-macroVersion = "2026.12.27"
-
-# Enable this to be able to launch a secondary slicer too (its path stays optional)
-enableSecondSlicer = True 
+macroVersion = "2026.12.27c"
 
 # Choose which file formats to export automatically.
 # Comment out (#) the ones you do not need.
@@ -276,18 +273,25 @@ def runDialog(dialog):
 
 prefPath = "User parameter:BaseApp/Preferences/Macros/SmartExporter"
 
-def getPreferences():
+def getSlicerPreferences():
     param = FreeCAD.ParamGet(prefPath)
-    slicerPath = param.GetString("slicerPath", "")
-    slicerPathTwo = param.GetString("slicerPathTwo", "")
-    launchSlicer = param.GetBool("launchSlicer", True)
-    return slicerPath, slicerPathTwo, launchSlicer
+    path, pathTwo = param.GetString("slicerPath", ""), param.GetString("slicerPathTwo", "")
+    launchBefore = param.GetBool("launchSlicer", True) # Older versions had a single choice for both slicers
+    return {
+        "path": path,
+        "launch": param.GetBool("launchSlicerOne", launchBefore),
+        "pathTwo": pathTwo,
+        "launchTwo": param.GetBool("launchSlicerTwo", launchBefore and bool(pathTwo)),
+        "useSecond": param.GetBool("useSecondSlicer", bool(pathTwo)),
+    }
 
-def savePreferences(slicerPath, slicerPathTwo, launchSlicer):
+def saveSlicerPreferences(values):
     param = FreeCAD.ParamGet(prefPath)
-    param.SetString("slicerPath", slicerPath)
-    param.SetString("slicerPathTwo", slicerPathTwo)
-    param.SetBool("launchSlicer", launchSlicer)
+    param.SetString("slicerPath", values["path"])
+    param.SetBool("launchSlicerOne", values["launch"])
+    param.SetString("slicerPathTwo", values["pathTwo"])
+    param.SetBool("launchSlicerTwo", values["launchTwo"])
+    param.SetBool("useSecondSlicer", values["useSecond"])
 
 def getScopePreferences():
     param = FreeCAD.ParamGet(prefPath)
@@ -502,6 +506,49 @@ def getSlicerHelp():
     return ("<b>How to find your slicer:</b> select its AppImage with Browse..., or run "
             "<i>which</i> followed by the slicer's command in a terminal and paste the result below.")
 
+class SlicerRow(QtWidgets.QWidget):
+    """One slicer: whether to launch it after the export, and where its program is."""
+    def __init__(self, title, path, launch):
+        super().__init__()
+        self.title = title
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.launchCheckbox = QtWidgets.QCheckBox(f"Launch {title}:")
+        self.launchCheckbox.setChecked(launch)
+        self.pathEdit = QtWidgets.QLineEdit(path)
+        self.pathEdit.setPlaceholderText("Paste the path here, or click Browse...")
+        browse = QtWidgets.QPushButton("Browse...")
+        browse.setAutoDefault(False)
+        browse.clicked.connect(lambda _=False: self.browse())
+        layout.addWidget(self.launchCheckbox)
+        layout.addWidget(self.pathEdit, 1)
+        layout.addWidget(browse)
+
+    def getPath(self):
+        # "Copy as path" in Windows adds quotes
+        return self.pathEdit.text().strip().strip('"').strip()
+
+    def browse(self):
+        selectedFile, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, f"Select the executable of {self.title}", os.path.dirname(self.getPath()),
+            "Executables (*.exe *.AppImage *.app);;All Files (*)")
+        if selectedFile:
+            self.pathEdit.setText(os.path.normpath(selectedFile))
+            self.launchCheckbox.setChecked(True)
+
+    def findProblem(self):
+        """What is wrong with the path, or None."""
+        path = self.getPath()
+        if not path:
+            return "Its path is empty."
+        if path.lower().endswith(".lnk"):
+            return f"This is only a shortcut:\n{path}\nRight click it, choose 'Open file location' and use the .exe file you find there."
+        if os.path.isdir(path) and not path.endswith(".app"):
+            return f"This is a folder:\n{path}\nChoose the slicer's program file inside it."
+        if not os.path.exists(path):
+            return f"This program was not found:\n{path}"
+        return None
+
 class ExportWizardDialog(QtWidgets.QDialog):
     def __init__(self, doc, entries, selectedEntries, ignoredLabels):
         super().__init__(FreeCADGui.getMainWindow())
@@ -512,7 +559,6 @@ class ExportWizardDialog(QtWidgets.QDialog):
         self.entries = entries
         self.selectedEntries = selectedEntries
         self.ignoredLabels = ignoredLabels
-        self.slicerPath, self.slicerPathTwo, self.launchSlicer = getPreferences()
 
         mainLayout = QtWidgets.QVBoxLayout(self)
 
@@ -524,23 +570,21 @@ class ExportWizardDialog(QtWidgets.QDialog):
         # --- SLICER BLOCK ---
         slicerGroup = QtWidgets.QGroupBox("Slicers")
         slicerLayout = QtWidgets.QVBoxLayout(slicerGroup)
-        self.launchCheckbox = QtWidgets.QCheckBox("Launch Slicer(s) after export")
-        self.launchCheckbox.setChecked(self.launchSlicer)
-        slicerLayout.addWidget(self.launchCheckbox)
-
-        self.pathRows = []
         helpLabel = QtWidgets.QLabel(getSlicerHelp())
         helpLabel.setWordWrap(True)
         slicerLayout.addWidget(helpLabel)
-        self.pathRows.append(helpLabel)
-        self.pathEdit = self.addPathRow(slicerLayout, "Slicer 1:", self.slicerPath)
-        self.pathEditTwo = None
-        if enableSecondSlicer:
-            self.pathEditTwo = self.addPathRow(slicerLayout, "Slicer 2:", self.slicerPathTwo)
-            self.pathEditTwo.setPlaceholderText("Optional")
+
+        slicers = getSlicerPreferences()
+        self.slicerRow = SlicerRow("Slicer 1", slicers["path"], slicers["launch"])
+        slicerLayout.addWidget(self.slicerRow)
+        self.secondCheckbox = QtWidgets.QCheckBox("Use a second slicer")
+        self.secondCheckbox.setChecked(slicers["useSecond"])
+        slicerLayout.addWidget(self.secondCheckbox)
+        self.slicerRowTwo = SlicerRow("Slicer 2", slicers["pathTwo"], slicers["launchTwo"])
+        self.slicerRowTwo.setVisible(slicers["useSecond"])
+        slicerLayout.addWidget(self.slicerRowTwo)
+        self.secondCheckbox.toggled.connect(self.onSecondToggled)
         mainLayout.addWidget(slicerGroup)
-        self.launchCheckbox.toggled.connect(self.onLaunchToggled)
-        self.onLaunchToggled(self.launchSlicer)
 
         # --- BUTTONS BLOCK ---
         btnLayout = QtWidgets.QHBoxLayout()
@@ -554,11 +598,20 @@ class ExportWizardDialog(QtWidgets.QDialog):
         self.btnExport.clicked.connect(self.onExport)
         self.btnCancel.clicked.connect(self.reject)
 
+        self.fitHeight()
+
+    def fitHeight(self):
         # Wrapped texts make Qt underestimate the height: ask for the one that really fits
+        layout = self.layout()
+        layout.activate()
         self.setMinimumWidth(560)
-        neededHeight = max(mainLayout.totalHeightForWidth(560), mainLayout.totalSizeHint().height())
+        neededHeight = max(layout.totalHeightForWidth(560), layout.totalSizeHint().height())
         self.setMinimumHeight(neededHeight)
-        self.resize(560, neededHeight)
+        self.resize(max(self.width(), 560), neededHeight)
+
+    def onSecondToggled(self, state):
+        self.slicerRowTwo.setVisible(state)
+        self.fitHeight()
 
     def buildScopeBlock(self, mainLayout):
         self.unchecked = getUncheckedKeys(self.doc)
@@ -647,60 +700,29 @@ class ExportWizardDialog(QtWidgets.QDialog):
         for row in range(self.objectList.count()):
             self.objectList.item(row).setCheckState(QtCore.Qt.Checked if ticked else QtCore.Qt.Unchecked)
 
-    def addPathRow(self, layout, title, path):
-        row = QtWidgets.QHBoxLayout()
-        edit = QtWidgets.QLineEdit(path)
-        browse = QtWidgets.QPushButton("Browse...")
-        browse.setAutoDefault(False)
-        browse.clicked.connect(lambda _=False: self.browsePath(edit, title))
-        row.addWidget(QtWidgets.QLabel(title))
-        row.addWidget(edit)
-        row.addWidget(browse)
-        layout.addLayout(row)
-        self.pathRows += [edit, browse]
-        return edit
-
-    def browsePath(self, edit, title):
-        selectedFile, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, f"Select the executable of {title.rstrip(':')}", os.path.dirname(edit.text()),
-            "Executables (*.exe *.AppImage *.app);;All Files (*)")
-        if selectedFile:
-            edit.setText(os.path.normpath(selectedFile))
-
-    def onLaunchToggled(self, state):
-        for widget in self.pathRows:
-            widget.setEnabled(state)
-
     def onExport(self):
         self.entriesToExport = [entry for entry in self.shownEntries if entry["key"] not in self.currentUnchecked()]
         if not self.entriesToExport:
             QtWidgets.QMessageBox.warning(self, "Nothing To Export", "Please tick at least one object to export.")
             return
 
-        launchRequested = self.launchCheckbox.isChecked()
-        currentPath = self.pathEdit.text().strip().strip('"')
-        currentPathTwo = self.pathEditTwo.text().strip().strip('"') if self.pathEditTwo else self.slicerPathTwo
-
+        # A hidden second slicer is never launched, but its settings are kept
+        rows = [self.slicerRow] + ([self.slicerRowTwo] if self.secondCheckbox.isChecked() else [])
         self.slicersToLaunch = []
-        if launchRequested:
-            requested = [currentPath] + ([currentPathTwo] if self.pathEditTwo else [])
-            self.slicersToLaunch = [path for path in requested if path]
-            if not self.slicersToLaunch:
-                QtWidgets.QMessageBox.warning(self, "Missing Slicer", "No slicer is set.\nPlease set at least one slicer or untick 'Launch Slicer(s) after export'.")
-                return
-            for path in self.slicersToLaunch:
-                if os.path.isdir(path) and not path.endswith(".app"):
-                    QtWidgets.QMessageBox.warning(self, "Wrong Slicer Path", f"This is a folder:\n{path}\n\nPlease choose the slicer's program file inside it.")
+        for row in rows:
+            if row.launchCheckbox.isChecked():
+                problem = row.findProblem()
+                if problem:
+                    QtWidgets.QMessageBox.warning(self, f"Check {row.title}", f"{problem}\n\nPlease correct the path of {row.title}, or untick it.")
                     return
-                if path.lower().endswith(".lnk"):
-                    QtWidgets.QMessageBox.warning(self, "Wrong Slicer Path", f"This is only a shortcut:\n{path}\n\nRight click it, choose 'Open file location' and use the .exe file you find there.")
-                    return
-                if not os.path.exists(path):
-                    QtWidgets.QMessageBox.warning(self, "Missing Slicer", f"This slicer was not found:\n{path}\n\nPlease correct the path, clear it, or untick 'Launch Slicer(s) after export'.")
-                    return
+                self.slicersToLaunch.append(row.getPath())
 
         saveProjectRoot(self.doc, self.folderBox.root)
-        savePreferences(currentPath, currentPathTwo, launchRequested)
+        saveSlicerPreferences({
+            "path": self.slicerRow.getPath(), "launch": self.slicerRow.launchCheckbox.isChecked(),
+            "pathTwo": self.slicerRowTwo.getPath(), "launchTwo": self.slicerRowTwo.launchCheckbox.isChecked(),
+            "useSecond": self.secondCheckbox.isChecked(),
+        })
         scope = self.scopeCombo.currentData()
         if scope != "selected":
             saveScopePreferences(scope == "visible", self.referencedCheckbox.isChecked())
