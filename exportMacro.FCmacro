@@ -7,6 +7,7 @@ import Part
 import json
 import os
 import subprocess
+import sys
 import time
 
 # Handle PySide compatibility across different FreeCAD versions
@@ -175,11 +176,12 @@ def getNestedNames(doc):
             consumed.update(child.Name for child in obj.ViewObject.claimChildren())
     return consumed, contained
 
-def collectExportables(doc):
+def collectExportables(doc, startObjects=None):
     """
-    Walk the dependency tree of doc and list every single printable object once.
+    Walk the dependency tree of doc (or only startObjects and their content) and
+    list every single printable object once.
     Containers are opened, links are followed, shape binders are ignored.
-    Each entry: {"obj", "key", "visible", "referenced"}
+    Each entry: {"obj", "label", "key", "visible", "referenced"}
     """
     entries = {}
     nestedCache = {}
@@ -212,8 +214,16 @@ def collectExportables(doc):
         referenced = real.Document != doc
         key = f"{os.path.basename(real.Document.FileName) or real.Document.Name}#{real.Name}" if referenced else real.Name
         entry = entries.setdefault((real.Document.Name, real.Name),
-                                   {"obj": real, "key": key, "visible": False, "referenced": referenced})
+                                   {"obj": real, "label": obj.Label, "key": key, "visible": False, "referenced": referenced})
+        if obj == real:
+            # The name of the object itself wins over the name of a link to it
+            entry["label"] = real.Label
         entry["visible"] = entry["visible"] or visible
+
+    if startObjects is not None:
+        for obj in startObjects:
+            visit(obj, True)
+        return list(entries.values())
 
     consumed, contained = nested(doc)
     for obj in doc.Objects:
@@ -221,18 +231,44 @@ def collectExportables(doc):
             visit(obj, True)
     return list(entries.values())
 
-def assignFileNames(objects, activeDoc):
+def collectSelected(selection):
     """
-    One unique file name per object. Referenced parts are often all called "Body",
+    Turn the selection into export entries. Something selected inside a Body (a face,
+    a sketch, a pad...) counts as the whole Body. A selected Part or Assembly is one
+    single file. Returns (entries, labels of the selected objects without any solid).
+    """
+    entries, ignored = {}, []
+    for obj in selection:
+        parent = obj.getParentGeoFeatureGroup()
+        if parent and isBody(parent):
+            obj = parent
+        real = resolveLink(obj)
+        if real is None or isBinder(real):
+            usable = False
+        elif isContainer(real):
+            usable = any(entry["visible"] for entry in collectExportables(real.Document, getContainerChildren(real)))
+        else:
+            usable = isPrintable(real)
+        if usable:
+            entries[obj.Name] = {"obj": obj, "label": obj.Label, "key": obj.Name,
+                                 "visible": bool(obj.Visibility), "referenced": False}
+        else:
+            ignored.append(obj.Label)
+    return list(entries.values()), ignored
+
+def assignFileNames(entries, activeDoc):
+    """
+    One unique file name per entry. Referenced parts are often all called "Body",
     so on a clash the name of their document is put in front.
     """
-    labels = [sanitizeFileName(obj.Label).replace(" ", "_") for obj in objects]
+    labels = [sanitizeFileName(entry["label"]).replace(" ", "_") for entry in entries]
     lowered = [label.lower() for label in labels]
     used, names = set(), []
-    for obj, label in zip(objects, labels):
+    for entry, label in zip(entries, labels):
         name = label
-        if lowered.count(label.lower()) > 1 and obj.Document != activeDoc:
-            name = f"{sanitizeFileName(obj.Document.Label).replace(' ', '_')}_{label}"
+        ownerDoc = entry["obj"].Document
+        if lowered.count(label.lower()) > 1 and ownerDoc != activeDoc:
+            name = f"{sanitizeFileName(ownerDoc.Label).replace(' ', '_')}_{label}"
         candidate, counter = name, 2
         while candidate.lower() in used:
             candidate = f"{name}_{counter}"
@@ -241,27 +277,38 @@ def assignFileNames(objects, activeDoc):
         names.append(candidate)
     return names
 
+def getSlicerHelp():
+    """How to find the slicer executable on the current operating system."""
+    if sys.platform.startswith("win"):
+        return ("<b>How to find your slicer:</b><ol>"
+                "<li>Open the Start menu and type the name of the slicer.</li>"
+                "<li>Right click it and choose <i>Open file location</i>.</li>"
+                "<li>If that folder only has a shortcut (small arrow on the icon), right click "
+                "the shortcut and choose <i>Open file location</i> again.</li>"
+                "<li>Hold Shift, right click the slicer's .exe file, choose <i>Copy as path</i> "
+                "and paste it below. Or click Browse... and select that file.</li></ol>")
+    if sys.platform == "darwin":
+        return ("<b>How to find your slicer:</b> click Browse..., open the <i>Applications</i> "
+                "folder and select the slicer.")
+    return ("<b>How to find your slicer:</b> select its AppImage with Browse..., or run "
+            "<i>which</i> followed by the slicer's command in a terminal and paste the result below.")
+
 class ExportWizardDialog(QtWidgets.QDialog):
-    def __init__(self, doc, selection):
+    def __init__(self, doc, entries, selectedEntries, ignoredLabels):
         super().__init__(FreeCADGui.getMainWindow())
         self.setWindowTitle("Export wizard")
         self.setModal(True)
-        self.resize(550, 250)
 
         self.doc = doc
-        self.selection = selection
+        self.entries = entries
+        self.selectedEntries = selectedEntries
+        self.ignoredLabels = ignoredLabels
         self.slicerPath, self.slicerPathTwo, self.launchSlicer = getPreferences()
 
         mainLayout = QtWidgets.QVBoxLayout(self)
 
         # --- WHAT TO EXPORT BLOCK ---
-        if selection:
-            names = ", ".join(obj.Label for obj in selection)
-            selectionLabel = QtWidgets.QLabel(f"Exporting the selection: {names}")
-            selectionLabel.setWordWrap(True)
-            mainLayout.addWidget(selectionLabel)
-        else:
-            self.buildScopeBlock(mainLayout)
+        self.buildScopeBlock(mainLayout)
 
         # --- SLICER BLOCK ---
         slicerGroup = QtWidgets.QGroupBox("Slicers")
@@ -271,6 +318,10 @@ class ExportWizardDialog(QtWidgets.QDialog):
         slicerLayout.addWidget(self.launchCheckbox)
 
         self.pathRows = []
+        helpLabel = QtWidgets.QLabel(getSlicerHelp())
+        helpLabel.setWordWrap(True)
+        slicerLayout.addWidget(helpLabel)
+        self.pathRows.append(helpLabel)
         self.pathEdit = self.addPathRow(slicerLayout, "Slicer 1:", self.slicerPath)
         self.pathEditTwo = None
         if enableSecondSlicer:
@@ -292,23 +343,38 @@ class ExportWizardDialog(QtWidgets.QDialog):
         self.btnExport.clicked.connect(self.onExport)
         self.btnCancel.clicked.connect(self.reject)
 
+        # Wrapped texts make Qt underestimate the height: ask for the one that really fits
+        self.setMinimumWidth(560)
+        neededHeight = max(mainLayout.totalHeightForWidth(560), mainLayout.totalSizeHint().height())
+        self.setMinimumHeight(neededHeight)
+        self.resize(560, neededHeight)
+
     def buildScopeBlock(self, mainLayout):
-        self.entries = collectExportables(self.doc)
         self.unchecked = getUncheckedKeys(self.doc)
+        self.uncheckedSelected = set()
         onlyVisible, includeReferenced = getScopePreferences()
 
-        group = QtWidgets.QGroupBox("Nothing is selected: choose what to export")
+        group = QtWidgets.QGroupBox("Choose what to export")
         layout = QtWidgets.QVBoxLayout(group)
 
-        self.visibilityCombo = QtWidgets.QComboBox()
-        self.visibilityCombo.addItem("Only visible objects")
-        self.visibilityCombo.addItem("All objects, hidden ones too")
-        self.visibilityCombo.setCurrentIndex(0 if onlyVisible else 1)
-        layout.addWidget(self.visibilityCombo)
+        if self.ignoredLabels:
+            ignoredLabel = QtWidgets.QLabel("Selected but ignored, because there is no visible solid in it: "
+                                            + ", ".join(self.ignoredLabels))
+            ignoredLabel.setWordWrap(True)
+            layout.addWidget(ignoredLabel)
+
+        self.scopeCombo = QtWidgets.QComboBox()
+        if self.selectedEntries:
+            self.scopeCombo.addItem("Only the selected objects", "selected")
+        self.scopeCombo.addItem("Only visible objects", "visible")
+        self.scopeCombo.addItem("All objects, hidden ones too", "all")
+        # A selection always comes first, otherwise the last choice is used
+        if not self.selectedEntries:
+            self.scopeCombo.setCurrentIndex(0 if onlyVisible else 1)
+        layout.addWidget(self.scopeCombo)
 
         self.referencedCheckbox = QtWidgets.QCheckBox("Include objects referenced from other documents")
         self.referencedCheckbox.setChecked(includeReferenced)
-        self.referencedCheckbox.setVisible(any(entry["referenced"] for entry in self.entries))
         layout.addWidget(self.referencedCheckbox)
 
         self.objectList = QtWidgets.QListWidget()
@@ -323,39 +389,48 @@ class ExportWizardDialog(QtWidgets.QDialog):
             button.clicked.connect(lambda _=False, state=ticked: self.setAllTicked(state))
             tickLayout.addWidget(button)
         layout.addLayout(tickLayout)
-        mainLayout.addWidget(group)
+        mainLayout.addWidget(group, 1)
 
         self.refreshObjectList()
-        self.visibilityCombo.currentIndexChanged.connect(self.refreshObjectList)
+        self.scopeCombo.currentIndexChanged.connect(self.refreshObjectList)
         self.referencedCheckbox.toggled.connect(self.refreshObjectList)
         self.objectList.itemChanged.connect(self.onItemChanged)
 
+    def currentUnchecked(self):
+        # What is unticked in a selection is not remembered: it only matters this time
+        return self.uncheckedSelected if self.scopeCombo.currentData() == "selected" else self.unchecked
+
     def refreshObjectList(self, *_):
-        onlyVisible = self.visibilityCombo.currentIndex() == 0
+        scope = self.scopeCombo.currentData()
         includeReferenced = self.referencedCheckbox.isChecked()
-        self.shownEntries = [entry for entry in self.entries
-                             if (entry["visible"] or not onlyVisible)
-                             and (includeReferenced or not entry["referenced"])]
+        self.referencedCheckbox.setVisible(scope != "selected" and any(entry["referenced"] for entry in self.entries))
+        if scope == "selected":
+            self.shownEntries = self.selectedEntries
+        else:
+            self.shownEntries = [entry for entry in self.entries
+                                 if (entry["visible"] or scope == "all")
+                                 and (includeReferenced or not entry["referenced"])]
+        unchecked = self.currentUnchecked()
         self.objectList.blockSignals(True)
         self.objectList.clear()
         for entry in self.shownEntries:
-            text = entry["obj"].Label
+            text = entry["label"]
             if entry["referenced"]:
                 text += f"   (from {entry['obj'].Document.Label})"
             if not entry["visible"]:
                 text += "   [hidden]"
             item = QtWidgets.QListWidgetItem(text)
             item.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsUserCheckable)
-            item.setCheckState(QtCore.Qt.Unchecked if entry["key"] in self.unchecked else QtCore.Qt.Checked)
+            item.setCheckState(QtCore.Qt.Unchecked if entry["key"] in unchecked else QtCore.Qt.Checked)
             self.objectList.addItem(item)
         self.objectList.blockSignals(False)
 
     def onItemChanged(self, item):
         key = self.shownEntries[self.objectList.row(item)]["key"]
         if item.checkState() == QtCore.Qt.Checked:
-            self.unchecked.discard(key)
+            self.currentUnchecked().discard(key)
         else:
-            self.unchecked.add(key)
+            self.currentUnchecked().add(key)
 
     def setAllTicked(self, ticked):
         for row in range(self.objectList.count()):
@@ -386,13 +461,10 @@ class ExportWizardDialog(QtWidgets.QDialog):
             widget.setEnabled(state)
 
     def onExport(self):
-        if self.selection:
-            self.objectsToExport = self.selection
-        else:
-            self.objectsToExport = [entry["obj"] for entry in self.shownEntries if entry["key"] not in self.unchecked]
-            if not self.objectsToExport:
-                QtWidgets.QMessageBox.warning(self, "Nothing To Export", "Please tick at least one object to export.")
-                return
+        self.entriesToExport = [entry for entry in self.shownEntries if entry["key"] not in self.currentUnchecked()]
+        if not self.entriesToExport:
+            QtWidgets.QMessageBox.warning(self, "Nothing To Export", "Please tick at least one object to export.")
+            return
 
         launchRequested = self.launchCheckbox.isChecked()
         currentPath = self.pathEdit.text().strip().strip('"')
@@ -406,13 +478,20 @@ class ExportWizardDialog(QtWidgets.QDialog):
                 QtWidgets.QMessageBox.warning(self, "Missing Slicer", "No slicer is set.\nPlease set at least one slicer or untick 'Launch Slicer(s) after export'.")
                 return
             for path in self.slicersToLaunch:
+                if os.path.isdir(path) and not path.endswith(".app"):
+                    QtWidgets.QMessageBox.warning(self, "Wrong Slicer Path", f"This is a folder:\n{path}\n\nPlease choose the slicer's program file inside it.")
+                    return
+                if path.lower().endswith(".lnk"):
+                    QtWidgets.QMessageBox.warning(self, "Wrong Slicer Path", f"This is only a shortcut:\n{path}\n\nRight click it, choose 'Open file location' and use the .exe file you find there.")
+                    return
                 if not os.path.exists(path):
                     QtWidgets.QMessageBox.warning(self, "Missing Slicer", f"This slicer was not found:\n{path}\n\nPlease correct the path, clear it, or untick 'Launch Slicer(s) after export'.")
                     return
 
         savePreferences(currentPath, currentPathTwo, launchRequested)
-        if not self.selection:
-            saveScopePreferences(self.visibilityCombo.currentIndex() == 0, self.referencedCheckbox.isChecked())
+        scope = self.scopeCombo.currentData()
+        if scope != "selected":
+            saveScopePreferences(scope == "visible", self.referencedCheckbox.isChecked())
             saveUncheckedKeys(self.doc, self.unchecked)
         self.accept()
 
@@ -435,6 +514,10 @@ def exportFile(obj, fmt, outPath):
     # Some FreeCAD exporters fail without raising any error
     if not os.path.exists(outPath):
         raise RuntimeError("FreeCAD did not write the file")
+    # ...or write a file with nothing inside, which slicers refuse to open
+    if engine == "Mesh" and Mesh.Mesh(outPath).CountFacets == 0:
+        os.remove(outPath)
+        raise RuntimeError("the exported file was empty (is the object, or everything inside it, hidden?)")
 
 def askOverwrite(outPath):
     msg = QtWidgets.QMessageBox(FreeCADGui.getMainWindow())
@@ -468,12 +551,13 @@ def exportObjects():
         QtWidgets.QMessageBox.critical(None, "Unsaved Document", "There is no open document, or it has not been saved yet.\nPlease save the document first so the exporter knows where to place the files.")
         return
 
-    selection = FreeCADGui.Selection.getSelection()
-    if not selection and not collectExportables(doc):
+    selectedEntries, ignoredLabels = collectSelected(FreeCADGui.Selection.getSelection())
+    entries = collectExportables(doc)
+    if not entries and not selectedEntries:
         QtWidgets.QMessageBox.warning(None, "Nothing To Export", "This document does not contain any solid object to export.")
         return
 
-    dialog = ExportWizardDialog(doc, selection)
+    dialog = ExportWizardDialog(doc, entries, selectedEntries, ignoredLabels)
     if runDialog(dialog) != QtWidgets.QDialog.Accepted:
         return
 
@@ -497,8 +581,9 @@ def exportObjects():
     overwriteAll = False
     skipAll = False
 
-    objects = dialog.objectsToExport
-    for obj, safeName in zip(objects, assignFileNames(objects, doc)):
+    chosen = dialog.entriesToExport
+    for entry, safeName in zip(chosen, assignFileNames(chosen, doc)):
+        obj = entry["obj"]
         objectExports = {}
         for fmt in activeExports:
             if fmt not in formatRouting:
@@ -529,7 +614,7 @@ def exportObjects():
                 objectExports[fmt] = outPath
                 FreeCAD.Console.PrintMessage(f"Exported [{fmt}]: {outPath}\n")
             except Exception as e:
-                errors.append(f"{obj.Label} [{fmt}]: {str(e)}")
+                errors.append(f"{entry['label']} [{fmt}]: {str(e)}")
 
         if objectExports:
             exportedFilesByObject.append(objectExports)

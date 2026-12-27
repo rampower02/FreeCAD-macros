@@ -16,6 +16,7 @@ except ImportError:
 defaultFitAll = True
 defaultTransparentBg = False
 defaultBatchMode = True
+defaultCaptureScene = True    # Auto-capture also takes one picture of everything that is currently visible
 hideAssemblyJoints = True     # Hides Joints, Datums, and CoordinateSystems for cleaner screenshots
 
 # Name of the subfolder where screenshots are saved.
@@ -321,6 +322,7 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.comboMode = QtWidgets.QComboBox()
         self.comboMode.addItem("Single Shot (Capture current screen or selection)")
         self.comboMode.addItem("Auto-Capture All Parts (Isolates and shoots every item in tree)")
+        self.comboMode.addItem("Visible Objects (One picture of everything not hidden)")
 
         if isSpreadsheetContext:
             self.comboMode.setCurrentIndex(0)
@@ -333,11 +335,15 @@ class ImageWizardDialog(QtWidgets.QDialog):
         optLayout.addLayout(modeLayout)
 
         self.fileNameLayout = QtWidgets.QHBoxLayout()
-        self.fileNameLayout.addWidget(QtWidgets.QLabel("Single Shot Custom Name:"))
+        self.fileNameLayout.addWidget(QtWidgets.QLabel("Custom Name:"))
         self.lineFileName = QtWidgets.QLineEdit()
         self.lineFileName.setPlaceholderText("Leave empty to use selection or document name")
         self.fileNameLayout.addWidget(self.lineFileName)
         optLayout.addLayout(self.fileNameLayout)
+
+        self.chkScene = QtWidgets.QCheckBox("Auto-capture: also take one picture of all the visible objects together")
+        self.chkScene.setChecked(defaultCaptureScene and not isSpreadsheetContext)
+        optLayout.addWidget(self.chkScene)
 
         lineDivider = QtWidgets.QFrame()
         lineDivider.setFrameShape(QtWidgets.QFrame.HLine)
@@ -375,6 +381,7 @@ class ImageWizardDialog(QtWidgets.QDialog):
     def updateUIStates(self):
         isBatch = self.comboMode.currentIndex() == 1
         self.lineFileName.setEnabled(not isBatch)
+        self.chkScene.setEnabled(isBatch)
 
     def readCamera(self):
         try:
@@ -725,6 +732,12 @@ def isolateObject(targetObj):
         setVisible(doc.getObject(name), True)
     setVisible(targetObj, True)
 
+def hideClutter(doc):
+    if hideAssemblyJoints:
+        for obj in doc.Objects:
+            if isClutter(obj):
+                setVisible(obj, False)
+
 def isClutter(obj):
     return any(word in obj.TypeId for word in ("Joint", "Datum", "CoordinateSystem"))
 
@@ -856,7 +869,8 @@ def runImageWizard():
                 return
 
             # --- 3D single-shot ---
-            selection = FreeCADGui.Selection.getSelection()
+            isSceneMode = wizardDialog.comboMode.currentIndex() == 2
+            selection = [] if isSceneMode else FreeCADGui.Selection.getSelection()
             targetObj = selection[0] if selection else None
             baseName = sanitizeFileName(customName or (targetObj.Label if targetObj else activeDoc.Label))
 
@@ -896,6 +910,8 @@ def runImageWizard():
                             "Open that document's 3D window and try again.")
                         return
                 else:
+                    if isSceneMode:
+                        hideClutter(activeDoc)
                     activateThreeDView(mdiArea, activeDoc)
                     activeView = getViewForDoc(activeDoc, mdiArea)
 
@@ -911,6 +927,11 @@ def runImageWizard():
         else:
             partsAndBodies = collectPartsAndBodies(activeDoc)
             
+            captureTargets = list(partsAndBodies)
+            if wizardDialog.chkScene.isChecked():
+                # None stands for the scene as it is now, with everything that is not hidden
+                captureTargets.insert(0, None)
+
             if not partsAndBodies:
                 QtWidgets.QMessageBox.warning(None, "No Parts", "No valid bodies, parts, or assemblies found in the tree for auto-capture.")
                 return
@@ -923,14 +944,15 @@ def runImageWizard():
             writtenPaths = set()   # two objects can share a label: never overwrite our own images
 
             try:
-                for targetObj in partsAndBodies:
-                    if not hasattr(targetObj, "ViewObject") or targetObj.ViewObject is None:
+                for targetObj in captureTargets:
+                    if targetObj is not None and not targetObj.ViewObject:
                         continue
                     
-                    safeName = sanitizeFileName(targetObj.Label)
+                    targetLabel = targetObj.Label if targetObj is not None else activeDoc.Label
+                    safeName = sanitizeFileName(targetLabel)
                     filePath = os.path.join(imgDir, f"{safeName}.png")
 
-                    FreeCADGui.getMainWindow().statusBar().showMessage(f"Image Wizard: Capturing {targetObj.Label}...")
+                    FreeCADGui.getMainWindow().statusBar().showMessage(f"Image Wizard: Capturing {targetLabel}...")
                     FreeCADGui.updateGui()
 
                     if os.path.exists(filePath):
@@ -963,7 +985,7 @@ def runImageWizard():
                     # --- Spreadsheet branch ---
                     isSpreadsheet = False
                     actualSheet = targetObj
-                    while hasattr(actualSheet, "LinkedObject") and actualSheet.LinkedObject is not None:
+                    while actualSheet is not None and hasattr(actualSheet, "LinkedObject") and actualSheet.LinkedObject is not None:
                         actualSheet = actualSheet.LinkedObject
                     if actualSheet and "Spreadsheet" in actualSheet.TypeId:
                         isSpreadsheet = True
@@ -974,15 +996,18 @@ def runImageWizard():
                             if ok:
                                 FreeCAD.Console.PrintMessage(f"Saved Spreadsheet Image: {filePath}\n")
                             else:
-                                FreeCAD.Console.PrintError(f"Could not capture spreadsheet {targetObj.Label}\n")
+                                FreeCAD.Console.PrintError(f"Could not capture spreadsheet {targetLabel}\n")
                         except Exception as sheetError:
-                            FreeCAD.Console.PrintError(f"Could not capture spreadsheet {targetObj.Label}: {str(sheetError)}\n")
+                            FreeCAD.Console.PrintError(f"Could not capture spreadsheet {targetLabel}: {str(sheetError)}\n")
                         continue
 
                     # --- 3D body/part/assembly branch ---
                     # Only visibility is changed, and only in the document being captured
-                    objDoc = targetObj.Document
-                    isolateObject(targetObj)
+                    objDoc = activeDoc
+                    if targetObj is None:
+                        hideClutter(activeDoc)
+                    else:
+                        isolateObject(targetObj)
 
                     # Flush visibility changes before switching the active view
                     FreeCADGui.updateGui()
@@ -996,7 +1021,7 @@ def runImageWizard():
                     activateThreeDView(mdiArea, objDoc)
                     activeView = getViewForDoc(objDoc, mdiArea)
                     if not activeView:
-                        FreeCAD.Console.PrintError(f"No 3D view found for {objDoc.Label}, skipping {targetObj.Label}\n")
+                        FreeCAD.Console.PrintError(f"No 3D view found for {objDoc.Label}, skipping {targetLabel}\n")
                         continue
 
                     takeScreenshot(activeView, filePath, fitAll, isTransp, targetObj)
