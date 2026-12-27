@@ -1,6 +1,8 @@
 import FreeCAD
 import FreeCADGui
+import json
 import os
+import tempfile
 import time
 import re
 import math
@@ -13,27 +15,24 @@ except ImportError:
 # ====================
 # USER CONFIGURATION
 # ====================
+# Shown in the window title, to be sure FreeCAD is running the latest file
+macroVersion = "2026.12.27"
+
 defaultFitAll = True
 defaultTransparentBg = False
 defaultBatchMode = True
 defaultCaptureScene = True    # Auto-capture also takes one picture of everything that is currently visible
 hideAssemblyJoints = True     # Hides Joints, Datums, and CoordinateSystems for cleaner screenshots
 
-# Name of the subfolder where screenshots are saved.
-# The macro creates it automatically next to the open .FCStd file if it doesn't exist.
-# Example: if your file is at  C:/Projects/my_part.FCStd
-#          images are saved to C:/Projects/Images/
-# Change "Images" to any folder name you prefer.
+# Name of the subfolder of the project where screenshots are saved. It is created if it does not exist.
+# Example: your file is at     C:/Projects/Box/FreeCAD models/my_part.FCStd
+#          images are saved to C:/Projects/Box/Images/
 folderImages = "Images"
 
-# If your .FCStd file lives inside a folder with exactly this name, the Images folder
-# is created one level above that folder instead of next to the file.
-# Example: your file is at  C:/Projects/FreeCAD models/my_part.FCStd
-#          without this setting: images go to  C:/Projects/FreeCAD models/Images/
-#          with    this setting: images go to  C:/Projects/Images/
-# Change "FreeCAD models" to match the name of your model subfolder, or leave it as-is
-# if you don't use such a folder structure.
+# Folder names: these are the ones created by setupMacro. Keep them the same in the three macros.
+# Small differences in the real folders ("STL files", "stl", "Freecad Models"...) are recognised.
 bypassParentFolder = "FreeCAD models"
+projectSubfolders = ["3mf", "Images", "STEP files", "STL file", "test fit models", "PDF Drawings", "G-Code"]
 
 # The Yaw, Pitch and Roll explanatory image of the UI is stored as text (imageBase64) at the very end of this file.
 imageScaleFactor = 2.5 # Scaling factor of the UI image above. not meant to be changed
@@ -41,6 +40,210 @@ imageScaleFactor = 2.5 # Scaling factor of the UI image above. not meant to be c
 # ==========================================
 # MACRO LOGIC (Do not edit below this line)
 # ==========================================
+
+# ------------------------------------------
+# PROJECT FOLDERS AND FILES (identical in exportMacro and imageWizard)
+# ------------------------------------------
+rootsPrefPath = "User parameter:BaseApp/Preferences/Macros/ProjectFolders"
+
+def normalizeFolderName(name):
+    """"STL file", "stl files", "STL" and "Stl_Files" are all the same folder for the user."""
+    key = "".join(char for char in name.lower() if char.isalnum())
+    key = re.sub(r"(files?|folders?)$", "", key) or key
+    return key[:-1] if len(key) > 3 and key.endswith("s") else key
+
+def listFolders(parent):
+    try:
+        return sorted(entry.name for entry in os.scandir(parent) if entry.is_dir())
+    except OSError:
+        return []
+
+def hasFiles(folder):
+    try:
+        return any(entry.is_file() for entry in os.scandir(folder))
+    except OSError:
+        return False
+
+def findFolder(parent, defaultName):
+    """
+    Path of the subfolder of parent that corresponds to defaultName, even if it is
+    spelled a bit differently. None if there is none. A folder already in use wins
+    over an empty one, then the exact name wins.
+    """
+    matches = [name for name in listFolders(parent) if normalizeFolderName(name) == normalizeFolderName(defaultName)]
+    if not matches:
+        return None
+    matches.sort(key=lambda name: (not hasFiles(os.path.join(parent, name)), name != defaultName, name))
+    return os.path.join(parent, matches[0])
+
+def getOutputFolder(projectRoot, defaultName):
+    return findFolder(projectRoot, defaultName) or os.path.join(projectRoot, defaultName)
+
+def countProjectFolders(folder):
+    return sum(1 for name in [bypassParentFolder] + projectSubfolders if findFolder(folder, name))
+
+def guessProjectRoot(docDir):
+    # 1. The file is in "FreeCAD models", or in a subfolder of it
+    current = docDir
+    for _ in range(4):
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        if normalizeFolderName(os.path.basename(current)) == normalizeFolderName(bypassParentFolder):
+            return parent
+        current = parent
+    # 2. The file is next to the project subfolders
+    if countProjectFolders(docDir) > 0:
+        return docDir
+    # 3. The file is in some other subfolder of a project
+    if countProjectFolders(os.path.dirname(docDir)) >= 2:
+        return os.path.dirname(docDir)
+    return docDir
+
+def loadChosenRoots():
+    try:
+        data = json.loads(FreeCAD.ParamGet(rootsPrefPath).GetString("roots", "{}"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+def getProjectRoot(doc):
+    """The folder the user chose for this file, or else the most likely one."""
+    chosen = loadChosenRoots().get(os.path.normcase(doc.FileName))
+    if isinstance(chosen, str) and os.path.isdir(chosen):
+        return chosen
+    return guessProjectRoot(os.path.dirname(os.path.abspath(doc.FileName)))
+
+def saveProjectRoot(doc, root):
+    roots = loadChosenRoots()
+    roots.pop(os.path.normcase(doc.FileName), None)
+    if root != guessProjectRoot(os.path.dirname(os.path.abspath(doc.FileName))):
+        roots[os.path.normcase(doc.FileName)] = root
+    FreeCAD.ParamGet(rootsPrefPath).SetString("roots", json.dumps(roots))
+
+def checkDocumentFolder(doc):
+    """False (after telling the user why) if there is no folder to save files in."""
+    if not doc.FileName:
+        QtWidgets.QMessageBox.critical(FreeCADGui.getMainWindow(), "Unsaved Document", "This document has not been saved yet.\nPlease save it first, so the macro knows where the project is.")
+        return False
+    if not os.path.isdir(os.path.dirname(os.path.abspath(doc.FileName))):
+        QtWidgets.QMessageBox.critical(FreeCADGui.getMainWindow(), "Missing Folder", f"The folder of this document does not exist any more. It was probably moved or renamed:\n{os.path.dirname(doc.FileName)}\n\nPlease use 'Save As' first.")
+        return False
+    return True
+
+class ProjectFolderBox(QtWidgets.QGroupBox):
+    """Shows where the files will be saved and lets the user change it."""
+    def __init__(self, doc, folderNames):
+        super().__init__("Where the files are saved")
+        self.docDir = os.path.dirname(os.path.abspath(doc.FileName))
+        self.folderNames = folderNames
+        self.root = getProjectRoot(doc)
+        layout = QtWidgets.QHBoxLayout(self)
+        self.label = QtWidgets.QLabel()
+        self.label.setTextFormat(QtCore.Qt.PlainText)
+        self.label.setWordWrap(True)
+        layout.addWidget(self.label, 1)
+        button = QtWidgets.QPushButton("Change...")
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _=False: self.choose())
+        layout.addWidget(button)
+        self.refresh()
+
+    def choose(self):
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Select the project folder (the one that contains 'FreeCAD models')", self.root)
+        if folder:
+            folder = os.path.normpath(folder)
+            # Picking "FreeCAD models", "Images"... instead of the project folder is an easy mistake
+            known = [normalizeFolderName(name) for name in [bypassParentFolder] + projectSubfolders]
+            if normalizeFolderName(os.path.basename(folder)) in known and countProjectFolders(os.path.dirname(folder)) >= 2:
+                folder = os.path.dirname(folder)
+            self.root = folder
+            self.refresh()
+
+    def refresh(self):
+        outputs = [getOutputFolder(self.root, name) for name in self.folderNames]
+        text = f"Project folder: {self.root}\nSubfolders: " + ", ".join(
+            os.path.basename(path) + ("" if os.path.isdir(path) else " (new)") for path in outputs)
+        if self.docDir != self.root:
+            others = [findFolder(self.docDir, name) for name in self.folderNames]
+            others = [path for path in others if path and hasFiles(path)]
+            if others:
+                text += "\nWarning: there are other files here, they will not be touched: " + ", ".join(others)
+        self.label.setText(text)
+
+def cleanFileName(name):
+    """Make a name that is valid on Windows too, whatever the user typed."""
+    name = "".join(char for char in name if ord(char) >= 32).strip()[:150].rstrip(". ")
+    if name.split(".")[0].strip().upper() in {"CON", "PRN", "AUX", "NUL"} | {f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10)}:
+        name = "_" + name
+    return name or "Unnamed"
+
+def askExistingFiles(paths, keepText):
+    """
+    Ask once, before anything is written, what to do with the files that already exist.
+    Returns the set of paths to replace, or None if the user cancelled.
+    """
+    if not paths:
+        return set()
+
+    def ask(text, details, buttonTexts):
+        msg = QtWidgets.QMessageBox(FreeCADGui.getMainWindow())
+        msg.setWindowTitle("Files Already Exist")
+        msg.setIcon(QtWidgets.QMessageBox.Question)
+        msg.setText(text)
+        msg.setInformativeText(details)
+        buttons = [msg.addButton(buttonText, QtWidgets.QMessageBox.ActionRole) for buttonText in buttonTexts]
+        cancel = msg.addButton(QtWidgets.QMessageBox.Cancel)
+        # Pressing Enter or Esc by mistake never replaces anything
+        msg.setDefaultButton(cancel)
+        msg.setEscapeButton(cancel)
+        runDialog(msg)
+        clicked = msg.clickedButton()
+        return next((text for text, button in zip(buttonTexts, buttons) if button == clicked), None)
+
+    if len(paths) > 1:
+        shown = "\n".join(os.path.join(os.path.basename(os.path.dirname(path)), os.path.basename(path)) for path in paths[:12])
+        if len(paths) > 12:
+            shown += f"\n... and {len(paths) - 12} more"
+        answer = ask(f"{len(paths)} files already exist. Do you want to replace them?", shown,
+                     ["Replace all", keepText, "Ask one by one"])
+        if answer is None:
+            return None
+        if answer != "Ask one by one":
+            return set(paths) if answer == "Replace all" else set()
+
+    replaced = set()
+    for path in paths:
+        answer = ask(f"'{os.path.basename(path)}' already exists. Do you want to replace it?", os.path.dirname(path),
+                     ["Replace", keepText])
+        if answer is None:
+            return None
+        if answer == "Replace":
+            replaced.add(path)
+    return replaced
+
+def writeSafely(outPath, writer):
+    """
+    Let writer(path) create the file in a temporary folder, and move it in place only
+    if it worked: a failure never damages the file that was already there.
+    """
+    outDir = os.path.dirname(outPath)
+    os.makedirs(outDir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=outDir, prefix="tmp_") as tempDir:
+        tempPath = os.path.join(tempDir, os.path.basename(outPath))
+        writer(tempPath)
+        # Some FreeCAD functions fail without raising any error
+        if not os.path.isfile(tempPath) or os.path.getsize(tempPath) == 0:
+            raise RuntimeError("FreeCAD did not write the file")
+        for name in os.listdir(tempDir):
+            try:
+                os.replace(os.path.join(tempDir, name), os.path.join(outDir, name))
+            except PermissionError:
+                raise RuntimeError(f"cannot replace '{name}': is it open in another program, or read-only?")
+
+def runDialog(dialog):
+    # exec_ only exists in older PySide versions, exec only in newer ones
+    return dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
 
 prefPath = "User parameter:BaseApp/Preferences/Macros/ImageWizard"
 
@@ -59,17 +262,17 @@ def savePreferences(yawValue, pitchValue, rollValue, prefix="cam"):
 def sanitizeFileName(nameStr):
     """Removes illegal OS characters but preserves spaces and original case."""
     cleanName = re.sub(r'[\\/*?:"<>|]', "", nameStr)
-    return cleanName
+    return cleanFileName(cleanName)
 
-def getIncrementedPath(basePath):
-    directoryPath, fileName = os.path.split(basePath)
-    namePart, extPart = os.path.splitext(fileName)
+def getIncrementedPath(basePath, takenPaths=()):
+    """First free "name (1).png", "name (2).png"... that is not in takenPaths (normcased) either."""
+    namePart, extPart = os.path.splitext(basePath)
     counterNum = 1
-    newPath = os.path.join(directoryPath, f"{namePart} ({counterNum}){extPart}")
-    while os.path.exists(newPath):
+    while True:
+        newPath = f"{namePart} ({counterNum}){extPart}"
+        if not os.path.exists(newPath) and newPath.lower() not in takenPaths:
+            return newPath
         counterNum += 1
-        newPath = os.path.join(directoryPath, f"{namePart} ({counterNum}){extPart}")
-    return newPath
 
 def getMdiArea():
     mainWindow = FreeCADGui.getMainWindow()
@@ -216,9 +419,9 @@ def getActiveDocAndKind():
     return doc, isSpreadsheetContext, activeSheet
 
 class ImageWizardDialog(QtWidgets.QDialog):
-    def __init__(self, isSpreadsheetContext=False):
-        super().__init__()
-        self.setWindowTitle("Image Capturing Wizard")
+    def __init__(self, doc, isSpreadsheetContext=False):
+        super().__init__(FreeCADGui.getMainWindow())
+        self.setWindowTitle(f"Image Capturing Wizard ({macroVersion})")
         self.setModal(True)
         
         mainLayout = QtWidgets.QVBoxLayout(self)
@@ -364,7 +567,11 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.comboMode.currentIndexChanged.connect(self.updateUIStates)
         self.updateUIStates() 
 
-        # --- 3. ACTION BUTTONS ---
+        # --- 3. DESTINATION ---
+        self.folderBox = ProjectFolderBox(doc, [folderImages])
+        mainLayout.addWidget(self.folderBox)
+
+        # --- 4. ACTION BUTTONS ---
         btnLayoutAction = QtWidgets.QHBoxLayout()
         self.btnRun = QtWidgets.QPushButton("Execute Capture")
         self.btnCancel = QtWidgets.QPushButton("Cancel")
@@ -376,7 +583,9 @@ class ImageWizardDialog(QtWidgets.QDialog):
         self.btnRun.clicked.connect(self.accept)
         self.btnCancel.clicked.connect(self.reject)
         
-        self.setMinimumSize(500, targetHeight + 250)
+        # Wrapped texts make Qt underestimate the height: ask for the one that really fits
+        width = max(500, mainLayout.totalSizeHint().width())
+        self.setMinimumSize(width, max(mainLayout.totalHeightForWidth(width), mainLayout.totalSizeHint().height()))
 
     def updateUIStates(self):
         isBatch = self.comboMode.currentIndex() == 1
@@ -584,16 +793,6 @@ def captureSpreadsheet(actualSheet, filePath, currentMdiArea):
         flushGui()
     return saved
 
-def getImgDir(activeDoc):
-    docDir = os.path.dirname(activeDoc.FileName)
-    if os.path.basename(docDir) == bypassParentFolder:
-        projectRoot = os.path.dirname(docDir)
-    else:
-        projectRoot = docDir
-    imgDir = os.path.join(projectRoot, folderImages)
-    os.makedirs(imgDir, exist_ok=True)
-    return imgDir
-
 def isBinder(obj):
     return "Binder" in obj.TypeId
 
@@ -798,19 +997,11 @@ def runImageWizard():
 
     activeDoc = FreeCAD.ActiveDocument
 
-    # Guard: document exists but has never been saved → no path to save images next to
-    if not activeDoc.FileName:
-        QtWidgets.QMessageBox.critical(
-            None, "Unsaved Document",
-            "Please save the document first to establish the project directory."
-        )
+    if not checkDocumentFolder(activeDoc):
         return
 
     # Detect whether we were launched from a spreadsheet sub-window
     activeDoc, isSpreadsheetContext, launchedFromSheet = getActiveDocAndKind()
-
-    mdiArea = getMdiArea()
-    originalActiveSubWindow = mdiArea.activeSubWindow() if mdiArea else None
 
     if not isSpreadsheetContext:
         activeView = FreeCADGui.ActiveDocument.ActiveView
@@ -818,234 +1009,140 @@ def runImageWizard():
             QtWidgets.QMessageBox.warning(None, "No View", "No 3D view active.")
             return
 
-    wizardDialog = ImageWizardDialog(isSpreadsheetContext=isSpreadsheetContext)
-    if wizardDialog.exec() != QtWidgets.QDialog.Accepted:
+    wizardDialog = ImageWizardDialog(activeDoc, isSpreadsheetContext=isSpreadsheetContext)
+    if runDialog(wizardDialog) != QtWidgets.QDialog.Accepted:
         return
 
-    if not isSpreadsheetContext:
-        wizardDialog.applyCamera()
-
-    imgDir = getImgDir(activeDoc)
-
-    isBatch = wizardDialog.comboMode.currentIndex() == 1
-    fitAll = wizardDialog.chkFit.isChecked()
-    isTransp = wizardDialog.chkTransp.isChecked()
     savePreferences(wizardDialog.spinYaw.value(), wizardDialog.spinPitch.value(), wizardDialog.spinRoll.value(), "last")
+    saveProjectRoot(activeDoc, wizardDialog.folderBox.root)
 
     try:
-        # =====================================================================
-        # SINGLE SHOT MODE
-        # =====================================================================
-        if not isBatch:
-            customName = wizardDialog.lineFileName.text().strip()
-
-            # --- Spreadsheet single-shot ---
-            if isSpreadsheetContext and launchedFromSheet:
-                targetSheet = launchedFromSheet
-                baseName = sanitizeFileName(customName if customName else targetSheet.Label)
-                filePath = os.path.join(imgDir, f"{baseName}.png")
-
-                if os.path.exists(filePath):
-                    msgBox = QtWidgets.QMessageBox()
-                    msgBox.setWindowTitle("File Conflict")
-                    msgBox.setIcon(QtWidgets.QMessageBox.Question)
-                    msgBox.setText(f"The image '{os.path.basename(filePath)}' already exists.")
-                    msgBox.setInformativeText("Do you want to overwrite it?\n\nSelecting 'No' will save it as a new file e.g., (1).")
-                    msgBox.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.Cancel)
-                    msgBox.setDefaultButton(QtWidgets.QMessageBox.No)
-                    userChoice = msgBox.exec()
-                    if userChoice == QtWidgets.QMessageBox.Cancel:
-                        FreeCAD.Console.PrintMessage("Single capture cancelled by user.\n")
-                        return
-                    elif userChoice == QtWidgets.QMessageBox.No:
-                        filePath = getIncrementedPath(filePath)
-
-                ok = captureSpreadsheet(targetSheet, filePath, mdiArea)
-                if ok:
-                    FreeCAD.Console.PrintMessage(f"Saved Spreadsheet Image: {filePath}\n")
-                else:
-                    QtWidgets.QMessageBox.warning(None, "Capture Failed",
-                        f"Could not capture spreadsheet '{targetSheet.Label}'.")
-                return
-
-            # --- 3D single-shot ---
-            isSceneMode = wizardDialog.comboMode.currentIndex() == 2
-            selection = [] if isSceneMode else FreeCADGui.Selection.getSelection()
-            targetObj = selection[0] if selection else None
-            baseName = sanitizeFileName(customName or (targetObj.Label if targetObj else activeDoc.Label))
-
-            filePath = os.path.join(imgDir, f"{baseName}.png")
-
-            if os.path.exists(filePath):
-                msgBox = QtWidgets.QMessageBox()
-                msgBox.setWindowTitle("File Conflict")
-                msgBox.setIcon(QtWidgets.QMessageBox.Question)
-                msgBox.setText(f"The image '{os.path.basename(filePath)}' already exists.")
-                msgBox.setInformativeText("Do you want to overwrite it?\n\nSelecting 'No' will save it as a new file e.g., (1).")
-                msgBox.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.Cancel)
-                msgBox.setDefaultButton(QtWidgets.QMessageBox.No)
-                userChoice = msgBox.exec()
-                if userChoice == QtWidgets.QMessageBox.Cancel:
-                    FreeCAD.Console.PrintMessage("Single capture cancelled by user.\n")
-                    return
-                elif userChoice == QtWidgets.QMessageBox.No:
-                    filePath = getIncrementedPath(filePath)
-
-            visibilityState = buildVisibilitySnapshot()
-            try:
-                if targetObj is not None:
-                    objDoc = targetObj.Document
-                    isolateObject(targetObj)
-
-                    FreeCADGui.updateGui()
-                    QtWidgets.QApplication.processEvents()
-                    time.sleep(0.1)
-                    FreeCADGui.updateGui()
-
-                    activateThreeDView(mdiArea, objDoc)
-                    activeView = getViewForDoc(objDoc, mdiArea)
-                    if not activeView:
-                        QtWidgets.QMessageBox.warning(None, "No View",
-                            f"No 3D view is open for document '{objDoc.Label}'.\n"
-                            "Open that document's 3D window and try again.")
-                        return
-                else:
-                    if isSceneMode:
-                        hideClutter(activeDoc)
-                    activateThreeDView(mdiArea, activeDoc)
-                    activeView = getViewForDoc(activeDoc, mdiArea)
-
-                takeScreenshot(activeView, filePath, fitAll, isTransp, targetObj)
-                FreeCAD.Console.PrintMessage(f"Saved Image: {filePath}\n")
-            finally:
-                restoreVisibilitySnapshot(visibilityState)
-                FreeCADGui.Selection.clearSelection()
-
-        # =====================================================================
-        # BATCH MODE
-        # =====================================================================
-        else:
-            partsAndBodies = collectPartsAndBodies(activeDoc)
-            
-            captureTargets = list(partsAndBodies)
-            if wizardDialog.chkScene.isChecked():
-                # None stands for the scene as it is now, with everything that is not hidden
-                captureTargets.insert(0, None)
-
-            if not partsAndBodies:
-                QtWidgets.QMessageBox.warning(None, "No Parts", "No valid bodies, parts, or assemblies found in the tree for auto-capture.")
-                return
-
-            # Snapshot visibility across ALL open documents before we touch anything
-            visibilityState = buildVisibilitySnapshot()
-
-            overwriteAll = False
-            autoIncrementAll = False
-            writtenPaths = set()   # two objects can share a label: never overwrite our own images
-
-            try:
-                for targetObj in captureTargets:
-                    if targetObj is not None and not targetObj.ViewObject:
-                        continue
-                    
-                    targetLabel = targetObj.Label if targetObj is not None else activeDoc.Label
-                    safeName = sanitizeFileName(targetLabel)
-                    filePath = os.path.join(imgDir, f"{safeName}.png")
-
-                    FreeCADGui.getMainWindow().statusBar().showMessage(f"Image Wizard: Capturing {targetLabel}...")
-                    FreeCADGui.updateGui()
-
-                    if os.path.exists(filePath):
-                        if autoIncrementAll or os.path.normcase(filePath) in writtenPaths:
-                            filePath = getIncrementedPath(filePath)
-                        elif not overwriteAll:
-                            msgBox = QtWidgets.QMessageBox()
-                            msgBox.setWindowTitle("File Conflict")
-                            msgBox.setIcon(QtWidgets.QMessageBox.Question)
-                            msgBox.setText(f"The image '{os.path.basename(filePath)}' already exists.")
-                            msgBox.setInformativeText("Do you want to overwrite it?\n\nSelecting 'No' will save it as a new file e.g., (1).")
-                            msgBox.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.YesToAll | 
-                                                      QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.NoToAll | 
-                                                      QtWidgets.QMessageBox.Cancel)
-                            msgBox.setDefaultButton(QtWidgets.QMessageBox.NoToAll)
-                            userChoice = msgBox.exec()
-                            if userChoice == QtWidgets.QMessageBox.YesToAll:
-                                overwriteAll = True
-                            elif userChoice == QtWidgets.QMessageBox.NoToAll:
-                                autoIncrementAll = True
-                                filePath = getIncrementedPath(filePath)
-                            elif userChoice == QtWidgets.QMessageBox.No:
-                                filePath = getIncrementedPath(filePath)
-                            elif userChoice == QtWidgets.QMessageBox.Cancel:
-                                FreeCAD.Console.PrintMessage("Batch capture cancelled by user.\n")
-                                break
-
-                    writtenPaths.add(os.path.normcase(filePath))
-
-                    # --- Spreadsheet branch ---
-                    isSpreadsheet = False
-                    actualSheet = targetObj
-                    while actualSheet is not None and hasattr(actualSheet, "LinkedObject") and actualSheet.LinkedObject is not None:
-                        actualSheet = actualSheet.LinkedObject
-                    if actualSheet and "Spreadsheet" in actualSheet.TypeId:
-                        isSpreadsheet = True
-
-                    if isSpreadsheet:
-                        try:
-                            ok = captureSpreadsheet(actualSheet, filePath, mdiArea)
-                            if ok:
-                                FreeCAD.Console.PrintMessage(f"Saved Spreadsheet Image: {filePath}\n")
-                            else:
-                                FreeCAD.Console.PrintError(f"Could not capture spreadsheet {targetLabel}\n")
-                        except Exception as sheetError:
-                            FreeCAD.Console.PrintError(f"Could not capture spreadsheet {targetLabel}: {str(sheetError)}\n")
-                        continue
-
-                    # --- 3D body/part/assembly branch ---
-                    # Only visibility is changed, and only in the document being captured
-                    objDoc = activeDoc
-                    if targetObj is None:
-                        hideClutter(activeDoc)
-                    else:
-                        isolateObject(targetObj)
-
-                    # Flush visibility changes before switching the active view
-                    FreeCADGui.updateGui()
-                    QtWidgets.QApplication.processEvents()
-                    time.sleep(0.1)
-                    FreeCADGui.updateGui()
-
-                    # Switch to the correct document's 3D view, then fetch the view
-                    # directly from THAT gui document (not the global ActiveDocument,
-                    # which is unreliable when the target lives in a sub-document).
-                    activateThreeDView(mdiArea, objDoc)
-                    activeView = getViewForDoc(objDoc, mdiArea)
-                    if not activeView:
-                        FreeCAD.Console.PrintError(f"No 3D view found for {objDoc.Label}, skipping {targetLabel}\n")
-                        continue
-
-                    takeScreenshot(activeView, filePath, fitAll, isTransp, targetObj)
-                    FreeCAD.Console.PrintMessage(f"Saved Image: {filePath}\n")
-
-            finally:
-                restoreVisibilitySnapshot(visibilityState)
-                FreeCADGui.Selection.clearSelection()
-                FreeCADGui.getMainWindow().statusBar().clearMessage()
-                if mdiArea and originalActiveSubWindow:
-                    activateSubWindow(mdiArea, originalActiveSubWindow)
-                # Switch back to the originally active document
-                try:
-                    FreeCAD.setActiveDocument(activeDoc.Name)
-                    restoredView = FreeCADGui.ActiveDocument.ActiveView
-                    if restoredView:
-                        restoredView.fitAll()
-                except Exception:
-                    pass
-                FreeCADGui.updateGui()
-
+        plan = planCaptures(wizardDialog, activeDoc, launchedFromSheet if isSpreadsheetContext else None)
+        if plan:
+            captureAll(plan, wizardDialog, activeDoc, isSpreadsheetContext)
     except Exception as runtimeError:
         FreeCAD.Console.PrintError(f"Critical failure during capture: {str(runtimeError)}\n")
         QtWidgets.QMessageBox.critical(None, "Capture Error", f"An error occurred:\n{str(runtimeError)}")
+
+def planCaptures(wizardDialog, activeDoc, launchedFromSheet):
+    """
+    Decide what to capture and the file of each picture, and ask about the existing
+    files, before anything is written. Returns a list of (object, label, path), where
+    object None stands for the scene as it is now, with everything that is not hidden.
+    """
+    mode = wizardDialog.comboMode.currentIndex()
+    customName = re.sub(r"\.png$", "", wizardDialog.lineFileName.text().strip(), flags=re.IGNORECASE)
+
+    if launchedFromSheet:
+        targets = [(launchedFromSheet, customName or launchedFromSheet.Label)]
+    elif mode == 1:
+        targets = [(obj, obj.Label) for obj in collectPartsAndBodies(activeDoc) if obj.ViewObject]
+        if not targets:
+            QtWidgets.QMessageBox.warning(None, "No Parts", "No valid bodies, parts, or assemblies found in the tree for auto-capture.")
+            return None
+        if wizardDialog.chkScene.isChecked():
+            sceneName = activeDoc.Label
+            if sanitizeFileName(sceneName).lower() in [sanitizeFileName(label).lower() for _, label in targets]:
+                sceneName += " - all visible"
+            # First, before anything is hidden
+            targets.insert(0, (None, sceneName))
+    else:
+        selection = FreeCADGui.Selection.getSelection() if mode == 0 else []
+        targetObj = selection[0] if selection else None
+        targets = [(targetObj, customName or (targetObj.Label if targetObj else activeDoc.Label))]
+
+    imgDir = getOutputFolder(wizardDialog.folderBox.root, folderImages)
+    # Two objects can share a label: number them, or one picture would replace the other
+    taken = set()
+    plan = []
+    for targetObj, label in targets:
+        name = candidate = sanitizeFileName(label)
+        counter = 1
+        while candidate.lower() in taken:
+            candidate = f"{name} ({counter})"
+            counter += 1
+        taken.add(candidate.lower())
+        plan.append((targetObj, label, os.path.join(imgDir, f"{candidate}.png")))
+
+    existing = [path for _, _, path in plan if os.path.exists(path)]
+    replaced = askExistingFiles(existing, "Keep both (add a number)")
+    if replaced is None:
+        FreeCAD.Console.PrintMessage("Capture cancelled by user, nothing was changed.\n")
+        return None
+
+    takenPaths = {path.lower() for _, _, path in plan}
+    result = []
+    for targetObj, label, path in plan:
+        if path in existing and path not in replaced:
+            path = getIncrementedPath(path, takenPaths)
+            takenPaths.add(path.lower())
+        result.append((targetObj, label, path))
+    return result
+
+def captureTarget(targetObj, filePath, activeDoc, mdiArea, fitAll, isTransp):
+    sheet = targetObj
+    while sheet is not None and getattr(sheet, "LinkedObject", None) is not None:
+        sheet = sheet.LinkedObject
+    if sheet is not None and "Spreadsheet" in sheet.TypeId:
+        if not captureSpreadsheet(sheet, filePath, mdiArea):
+            raise RuntimeError("the spreadsheet could not be captured")
+        return
+
+    # Only visibility is changed, and only in the document being captured
+    if targetObj is None:
+        hideClutter(activeDoc)
+    else:
+        isolateObject(targetObj)
+
+    # Flush visibility changes before switching the active view
+    flushGui()
+    time.sleep(0.1)
+    FreeCADGui.updateGui()
+
+    activateThreeDView(mdiArea, activeDoc)
+    activeView = getViewForDoc(activeDoc, mdiArea)
+    if not activeView or not hasattr(activeView, "saveImage"):
+        raise RuntimeError("the document has no 3D view open")
+    takeScreenshot(activeView, filePath, fitAll, isTransp, targetObj)
+
+def captureAll(plan, wizardDialog, activeDoc, isSpreadsheetContext):
+    mdiArea = getMdiArea()
+    originalActiveSubWindow = mdiArea.activeSubWindow() if mdiArea else None
+    statusBar = FreeCADGui.getMainWindow().statusBar()
+    if not isSpreadsheetContext:
+        wizardDialog.applyCamera()
+
+    errors = []
+    # Snapshot visibility across ALL open documents before we touch anything
+    visibilityState = buildVisibilitySnapshot()
+    try:
+        for targetObj, label, filePath in plan:
+            statusBar.showMessage(f"Image Wizard: Capturing {label}...")
+            try:
+                writeSafely(filePath, lambda path: captureTarget(
+                    targetObj, path, activeDoc, mdiArea,
+                    wizardDialog.chkFit.isChecked(), wizardDialog.chkTransp.isChecked()))
+                FreeCAD.Console.PrintMessage(f"Saved Image: {filePath}\n")
+            except Exception as captureError:
+                errors.append(f"{label}: {captureError}")
+                FreeCAD.Console.PrintError(f"Could not capture {label}: {captureError}\n")
+    finally:
+        restoreVisibilitySnapshot(visibilityState)
+        FreeCADGui.Selection.clearSelection()
+        statusBar.showMessage(f"Image Wizard: {len(plan) - len(errors)} of {len(plan)} images saved in {os.path.dirname(plan[0][2])}", 15000)
+        if mdiArea and originalActiveSubWindow:
+            activateSubWindow(mdiArea, originalActiveSubWindow)
+        # Switch back to the originally active document
+        try:
+            FreeCAD.setActiveDocument(activeDoc.Name)
+            if len(plan) > 1:
+                FreeCADGui.ActiveDocument.ActiveView.fitAll()
+        except Exception:
+            pass
+        FreeCADGui.updateGui()
+
+    if errors:
+        QtWidgets.QMessageBox.warning(None, "Capture Failed", "These images could not be saved:\n\n" + "\n".join(errors))
 
 # Yaw, Pitch and Roll explanatory image (JPEG converted to Base64 text)
 imageBase64 = """

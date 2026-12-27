@@ -6,8 +6,10 @@ import Mesh
 import Part
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import time
 
 # Handle PySide compatibility across different FreeCAD versions
@@ -19,6 +21,9 @@ except ImportError:
 # ==========================================
 # USER CONFIGURATION: EXPORT SETTINGS
 # ==========================================
+# Shown in the window title, to be sure FreeCAD is running the latest file
+macroVersion = "2026.12.27"
+
 # Enable this to be able to launch a secondary slicer too (its path stays optional)
 enableSecondSlicer = True 
 
@@ -39,7 +44,11 @@ activeExports = [
 folderStep = "STEP files"
 folderStl = "STL file"
 folder3mf = "3mf"
+
+# Folder names: these are the ones created by setupMacro. Keep them the same in the three macros.
+# Small differences in the real folders ("STL files", "stl", "Freecad Models"...) are recognised.
 bypassParentFolder = "FreeCAD models"
+projectSubfolders = ["3mf", "Images", "STEP files", "STL file", "test fit models", "PDF Drawings", "G-Code"]
 
 # The slicer receives only one exported file per object, even if the macro exports several formats.
 # The first format of this list that was exported is used, so 3MF is preferred.
@@ -60,6 +69,210 @@ formatRouting = {
 # ==========================================
 # MACRO LOGIC (Do not edit below this line)
 # ==========================================
+
+# ------------------------------------------
+# PROJECT FOLDERS AND FILES (identical in exportMacro and imageWizard)
+# ------------------------------------------
+rootsPrefPath = "User parameter:BaseApp/Preferences/Macros/ProjectFolders"
+
+def normalizeFolderName(name):
+    """"STL file", "stl files", "STL" and "Stl_Files" are all the same folder for the user."""
+    key = "".join(char for char in name.lower() if char.isalnum())
+    key = re.sub(r"(files?|folders?)$", "", key) or key
+    return key[:-1] if len(key) > 3 and key.endswith("s") else key
+
+def listFolders(parent):
+    try:
+        return sorted(entry.name for entry in os.scandir(parent) if entry.is_dir())
+    except OSError:
+        return []
+
+def hasFiles(folder):
+    try:
+        return any(entry.is_file() for entry in os.scandir(folder))
+    except OSError:
+        return False
+
+def findFolder(parent, defaultName):
+    """
+    Path of the subfolder of parent that corresponds to defaultName, even if it is
+    spelled a bit differently. None if there is none. A folder already in use wins
+    over an empty one, then the exact name wins.
+    """
+    matches = [name for name in listFolders(parent) if normalizeFolderName(name) == normalizeFolderName(defaultName)]
+    if not matches:
+        return None
+    matches.sort(key=lambda name: (not hasFiles(os.path.join(parent, name)), name != defaultName, name))
+    return os.path.join(parent, matches[0])
+
+def getOutputFolder(projectRoot, defaultName):
+    return findFolder(projectRoot, defaultName) or os.path.join(projectRoot, defaultName)
+
+def countProjectFolders(folder):
+    return sum(1 for name in [bypassParentFolder] + projectSubfolders if findFolder(folder, name))
+
+def guessProjectRoot(docDir):
+    # 1. The file is in "FreeCAD models", or in a subfolder of it
+    current = docDir
+    for _ in range(4):
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        if normalizeFolderName(os.path.basename(current)) == normalizeFolderName(bypassParentFolder):
+            return parent
+        current = parent
+    # 2. The file is next to the project subfolders
+    if countProjectFolders(docDir) > 0:
+        return docDir
+    # 3. The file is in some other subfolder of a project
+    if countProjectFolders(os.path.dirname(docDir)) >= 2:
+        return os.path.dirname(docDir)
+    return docDir
+
+def loadChosenRoots():
+    try:
+        data = json.loads(FreeCAD.ParamGet(rootsPrefPath).GetString("roots", "{}"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+def getProjectRoot(doc):
+    """The folder the user chose for this file, or else the most likely one."""
+    chosen = loadChosenRoots().get(os.path.normcase(doc.FileName))
+    if isinstance(chosen, str) and os.path.isdir(chosen):
+        return chosen
+    return guessProjectRoot(os.path.dirname(os.path.abspath(doc.FileName)))
+
+def saveProjectRoot(doc, root):
+    roots = loadChosenRoots()
+    roots.pop(os.path.normcase(doc.FileName), None)
+    if root != guessProjectRoot(os.path.dirname(os.path.abspath(doc.FileName))):
+        roots[os.path.normcase(doc.FileName)] = root
+    FreeCAD.ParamGet(rootsPrefPath).SetString("roots", json.dumps(roots))
+
+def checkDocumentFolder(doc):
+    """False (after telling the user why) if there is no folder to save files in."""
+    if not doc.FileName:
+        QtWidgets.QMessageBox.critical(FreeCADGui.getMainWindow(), "Unsaved Document", "This document has not been saved yet.\nPlease save it first, so the macro knows where the project is.")
+        return False
+    if not os.path.isdir(os.path.dirname(os.path.abspath(doc.FileName))):
+        QtWidgets.QMessageBox.critical(FreeCADGui.getMainWindow(), "Missing Folder", f"The folder of this document does not exist any more. It was probably moved or renamed:\n{os.path.dirname(doc.FileName)}\n\nPlease use 'Save As' first.")
+        return False
+    return True
+
+class ProjectFolderBox(QtWidgets.QGroupBox):
+    """Shows where the files will be saved and lets the user change it."""
+    def __init__(self, doc, folderNames):
+        super().__init__("Where the files are saved")
+        self.docDir = os.path.dirname(os.path.abspath(doc.FileName))
+        self.folderNames = folderNames
+        self.root = getProjectRoot(doc)
+        layout = QtWidgets.QHBoxLayout(self)
+        self.label = QtWidgets.QLabel()
+        self.label.setTextFormat(QtCore.Qt.PlainText)
+        self.label.setWordWrap(True)
+        layout.addWidget(self.label, 1)
+        button = QtWidgets.QPushButton("Change...")
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _=False: self.choose())
+        layout.addWidget(button)
+        self.refresh()
+
+    def choose(self):
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Select the project folder (the one that contains 'FreeCAD models')", self.root)
+        if folder:
+            folder = os.path.normpath(folder)
+            # Picking "FreeCAD models", "Images"... instead of the project folder is an easy mistake
+            known = [normalizeFolderName(name) for name in [bypassParentFolder] + projectSubfolders]
+            if normalizeFolderName(os.path.basename(folder)) in known and countProjectFolders(os.path.dirname(folder)) >= 2:
+                folder = os.path.dirname(folder)
+            self.root = folder
+            self.refresh()
+
+    def refresh(self):
+        outputs = [getOutputFolder(self.root, name) for name in self.folderNames]
+        text = f"Project folder: {self.root}\nSubfolders: " + ", ".join(
+            os.path.basename(path) + ("" if os.path.isdir(path) else " (new)") for path in outputs)
+        if self.docDir != self.root:
+            others = [findFolder(self.docDir, name) for name in self.folderNames]
+            others = [path for path in others if path and hasFiles(path)]
+            if others:
+                text += "\nWarning: there are other files here, they will not be touched: " + ", ".join(others)
+        self.label.setText(text)
+
+def cleanFileName(name):
+    """Make a name that is valid on Windows too, whatever the user typed."""
+    name = "".join(char for char in name if ord(char) >= 32).strip()[:150].rstrip(". ")
+    if name.split(".")[0].strip().upper() in {"CON", "PRN", "AUX", "NUL"} | {f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10)}:
+        name = "_" + name
+    return name or "Unnamed"
+
+def askExistingFiles(paths, keepText):
+    """
+    Ask once, before anything is written, what to do with the files that already exist.
+    Returns the set of paths to replace, or None if the user cancelled.
+    """
+    if not paths:
+        return set()
+
+    def ask(text, details, buttonTexts):
+        msg = QtWidgets.QMessageBox(FreeCADGui.getMainWindow())
+        msg.setWindowTitle("Files Already Exist")
+        msg.setIcon(QtWidgets.QMessageBox.Question)
+        msg.setText(text)
+        msg.setInformativeText(details)
+        buttons = [msg.addButton(buttonText, QtWidgets.QMessageBox.ActionRole) for buttonText in buttonTexts]
+        cancel = msg.addButton(QtWidgets.QMessageBox.Cancel)
+        # Pressing Enter or Esc by mistake never replaces anything
+        msg.setDefaultButton(cancel)
+        msg.setEscapeButton(cancel)
+        runDialog(msg)
+        clicked = msg.clickedButton()
+        return next((text for text, button in zip(buttonTexts, buttons) if button == clicked), None)
+
+    if len(paths) > 1:
+        shown = "\n".join(os.path.join(os.path.basename(os.path.dirname(path)), os.path.basename(path)) for path in paths[:12])
+        if len(paths) > 12:
+            shown += f"\n... and {len(paths) - 12} more"
+        answer = ask(f"{len(paths)} files already exist. Do you want to replace them?", shown,
+                     ["Replace all", keepText, "Ask one by one"])
+        if answer is None:
+            return None
+        if answer != "Ask one by one":
+            return set(paths) if answer == "Replace all" else set()
+
+    replaced = set()
+    for path in paths:
+        answer = ask(f"'{os.path.basename(path)}' already exists. Do you want to replace it?", os.path.dirname(path),
+                     ["Replace", keepText])
+        if answer is None:
+            return None
+        if answer == "Replace":
+            replaced.add(path)
+    return replaced
+
+def writeSafely(outPath, writer):
+    """
+    Let writer(path) create the file in a temporary folder, and move it in place only
+    if it worked: a failure never damages the file that was already there.
+    """
+    outDir = os.path.dirname(outPath)
+    os.makedirs(outDir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=outDir, prefix="tmp_") as tempDir:
+        tempPath = os.path.join(tempDir, os.path.basename(outPath))
+        writer(tempPath)
+        # Some FreeCAD functions fail without raising any error
+        if not os.path.isfile(tempPath) or os.path.getsize(tempPath) == 0:
+            raise RuntimeError("FreeCAD did not write the file")
+        for name in os.listdir(tempDir):
+            try:
+                os.replace(os.path.join(tempDir, name), os.path.join(outDir, name))
+            except PermissionError:
+                raise RuntimeError(f"cannot replace '{name}': is it open in another program, or read-only?")
+
+def runDialog(dialog):
+    # exec_ only exists in older PySide versions, exec only in newer ones
+    return dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
 
 prefPath = "User parameter:BaseApp/Preferences/Macros/SmartExporter"
 
@@ -103,13 +316,9 @@ def saveUncheckedKeys(doc, keys):
         data[os.path.normcase(doc.FileName)] = sorted(keys)
     FreeCAD.ParamGet(prefPath).SetString("uncheckedObjects", json.dumps(data))
 
-def runDialog(dialog):
-    # exec_ only exists in older PySide versions, exec only in newer ones
-    return dialog.exec() if hasattr(dialog, "exec") else dialog.exec_()
-
 def sanitizeFileName(nameStr):
     cleanName = "".join("_" if char in '\\/*?:"<>|' else char for char in nameStr)
-    return cleanName.strip() or "Unnamed"
+    return cleanFileName(cleanName)
 
 def getSlicerFiles(exportedFilesByObject):
     slicerFiles = []
@@ -296,7 +505,7 @@ def getSlicerHelp():
 class ExportWizardDialog(QtWidgets.QDialog):
     def __init__(self, doc, entries, selectedEntries, ignoredLabels):
         super().__init__(FreeCADGui.getMainWindow())
-        self.setWindowTitle("Export wizard")
+        self.setWindowTitle(f"Export wizard ({macroVersion})")
         self.setModal(True)
 
         self.doc = doc
@@ -309,6 +518,8 @@ class ExportWizardDialog(QtWidgets.QDialog):
 
         # --- WHAT TO EXPORT BLOCK ---
         self.buildScopeBlock(mainLayout)
+        self.folderBox = ProjectFolderBox(doc, [formatRouting[fmt]["dir"] for fmt in getActiveFormats()])
+        mainLayout.addWidget(self.folderBox)
 
         # --- SLICER BLOCK ---
         slicerGroup = QtWidgets.QGroupBox("Slicers")
@@ -488,12 +699,18 @@ class ExportWizardDialog(QtWidgets.QDialog):
                     QtWidgets.QMessageBox.warning(self, "Missing Slicer", f"This slicer was not found:\n{path}\n\nPlease correct the path, clear it, or untick 'Launch Slicer(s) after export'.")
                     return
 
+        saveProjectRoot(self.doc, self.folderBox.root)
         savePreferences(currentPath, currentPathTwo, launchRequested)
         scope = self.scopeCombo.currentData()
         if scope != "selected":
             saveScopePreferences(scope == "visible", self.referencedCheckbox.isChecked())
             saveUncheckedKeys(self.doc, self.unchecked)
         self.accept()
+
+def getActiveFormats():
+    """The formats of activeExports, forgiving about upper and lower case. Unknown ones are ignored."""
+    formats = [str(fmt).strip().upper() for fmt in activeExports]
+    return [fmt for fmt in dict.fromkeys(formats) if fmt in formatRouting]
 
 def exportFile(obj, fmt, outPath):
     engine = formatRouting[fmt]["engine"]
@@ -511,25 +728,11 @@ def exportFile(obj, fmt, outPath):
         ImportGui.export([obj], outPath, {"exportHidden": False})
     else:
         ImportGui.export([obj], outPath)
-    # Some FreeCAD exporters fail without raising any error
     if not os.path.exists(outPath):
         raise RuntimeError("FreeCAD did not write the file")
-    # ...or write a file with nothing inside, which slicers refuse to open
+    # FreeCAD can also write a file with nothing inside, which slicers refuse to open
     if engine == "Mesh" and Mesh.Mesh(outPath).CountFacets == 0:
-        os.remove(outPath)
         raise RuntimeError("the exported file was empty (is the object, or everything inside it, hidden?)")
-
-def askOverwrite(outPath):
-    msg = QtWidgets.QMessageBox(FreeCADGui.getMainWindow())
-    msg.setWindowTitle("File Conflict")
-    msg.setIcon(QtWidgets.QMessageBox.Question)
-    msg.setText(f"The file '{os.path.basename(outPath)}' already exists.")
-    msg.setInformativeText("Do you want to overwrite it?\n\nSelecting 'No' keeps the old file.")
-    msg.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.YesToAll |
-                           QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.NoToAll |
-                           QtWidgets.QMessageBox.Cancel)
-    msg.setDefaultButton(QtWidgets.QMessageBox.YesToAll)
-    return runDialog(msg)
 
 def launchSlicers(slicerPaths, slicerFiles):
     errors = []
@@ -547,8 +750,17 @@ def launchSlicers(slicerPaths, slicerFiles):
 
 def exportObjects():
     doc = FreeCAD.ActiveDocument
-    if not doc or not doc.FileName:
-        QtWidgets.QMessageBox.critical(None, "Unsaved Document", "There is no open document, or it has not been saved yet.\nPlease save the document first so the exporter knows where to place the files.")
+    if not doc:
+        QtWidgets.QMessageBox.warning(None, "No Document Open", "Please open a FreeCAD document first.")
+        return
+    if not checkDocumentFolder(doc):
+        return
+    formats = getActiveFormats()
+    unknown = [fmt for fmt in activeExports if str(fmt).strip().upper() not in formatRouting]
+    if unknown or not formats:
+        QtWidgets.QMessageBox.critical(None, "Wrong Configuration", "Please check 'activeExports' at the top of the macro.\n"
+                                       + (f"Unknown formats: {', '.join(map(str, unknown))}\n" if unknown else "")
+                                       + f"Available formats: {', '.join(formatRouting)}")
         return
 
     selectedEntries, ignoredLabels = collectSelected(FreeCADGui.Selection.getSelection())
@@ -561,6 +773,19 @@ def exportObjects():
     if runDialog(dialog) != QtWidgets.QDialog.Accepted:
         return
 
+    # Decide every file name, and ask about the existing ones, before touching anything
+    projectRoot = dialog.folderBox.root
+    chosen = dialog.entriesToExport
+    outDirs = {fmt: getOutputFolder(projectRoot, formatRouting[fmt]["dir"]) for fmt in formats}
+    plan = [(entry, {fmt: os.path.join(outDirs[fmt], safeName + formatRouting[fmt]["ext"]) for fmt in formats})
+            for entry, safeName in zip(chosen, assignFileNames(chosen, doc))]
+    existing = [path for _, paths in plan for path in paths.values() if os.path.exists(path)]
+    replaced = askExistingFiles(existing, "Keep the old files" if len(existing) > 1 else "Keep the old file")
+    if replaced is None:
+        FreeCAD.Console.PrintMessage("Export cancelled by user, nothing was changed.\n")
+        return
+    kept = set(existing) - replaced
+
     # Auto-save the document before exporting
     try:
         doc.save()
@@ -569,48 +794,18 @@ def exportObjects():
         QtWidgets.QMessageBox.warning(None, "Save Failed", f"Could not auto-save the document: {str(e)}")
         return
 
-    docDir = os.path.dirname(doc.FileName)
-    if os.path.basename(docDir) == bypassParentFolder:
-        projectRoot = os.path.dirname(docDir)
-    else:
-        projectRoot = docDir
-
     exportedFilesByObject = []
-    keptFiles = []
     errors = []
-    overwriteAll = False
-    skipAll = False
-
-    chosen = dialog.entriesToExport
-    for entry, safeName in zip(chosen, assignFileNames(chosen, doc)):
-        obj = entry["obj"]
+    for entry, paths in plan:
         objectExports = {}
-        for fmt in activeExports:
-            if fmt not in formatRouting:
+        for fmt, outPath in paths.items():
+            if outPath in kept:
+                # The kept file can still be sent to the slicer
+                objectExports[fmt] = outPath
+                FreeCAD.Console.PrintWarning(f"Not exported, the existing file was kept: {outPath}\n")
                 continue
-
-            route = formatRouting[fmt]
-            outDir = os.path.join(projectRoot, route["dir"])
-            outPath = os.path.join(outDir, f"{safeName}{route['ext']}")
-
-            # File overwrite logic
-            if os.path.exists(outPath) and not overwriteAll:
-                answer = QtWidgets.QMessageBox.NoToAll if skipAll else askOverwrite(outPath)
-                if answer == QtWidgets.QMessageBox.Cancel:
-                    FreeCAD.Console.PrintMessage("Export process cancelled by user.\n")
-                    return
-                if answer == QtWidgets.QMessageBox.YesToAll:
-                    overwriteAll = True
-                elif answer != QtWidgets.QMessageBox.Yes:
-                    skipAll = skipAll or answer == QtWidgets.QMessageBox.NoToAll
-                    # The kept file can still be sent to the slicer
-                    objectExports[fmt] = outPath
-                    keptFiles.append(outPath)
-                    continue
-
             try:
-                os.makedirs(outDir, exist_ok=True)
-                exportFile(obj, fmt, outPath)
+                writeSafely(outPath, lambda path: exportFile(entry["obj"], fmt, path))
                 objectExports[fmt] = outPath
                 FreeCAD.Console.PrintMessage(f"Exported [{fmt}]: {outPath}\n")
             except Exception as e:
@@ -618,9 +813,6 @@ def exportObjects():
 
         if objectExports:
             exportedFilesByObject.append(objectExports)
-
-    for path in keptFiles:
-        FreeCAD.Console.PrintWarning(f"Not exported, the existing file was kept: {path}\n")
 
     # Launch Slicer(s)
     if dialog.slicersToLaunch:
