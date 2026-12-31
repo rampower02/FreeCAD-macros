@@ -1,3 +1,23 @@
+# Export Wizard
+#
+# Exports the selected, visible or all objects, each one to its own file, in the formats you tick,
+# and opens them in one or two slicers. Existing files are never replaced without asking.
+#
+# Copyright (C) 2026 rampower02. Written with the help of AI.
+# SPDX-License-Identifier: GPL-3.0-only
+
+__Name__ = "Export Wizard"
+__Comment__ = "Exports many objects at once, each to its own file, in the formats you tick, and opens them in one or two slicers."
+__Author__ = "rampower02"
+__Date__ = "2026-12-30"
+__Version__ = "2026.12.30"
+__License__ = "GPL-3.0-only"
+__Web__ = "https://github.com/rampower02/FreeCAD-macros"
+__Help__ = "Save the document, run the macro, tick the objects and the formats, then press Export."
+__Status__ = "Stable"
+__Requires__ = ""
+__Communication__ = "https://github.com/rampower02/FreeCAD-macros/issues"
+
 import FreeCAD
 import FreeCADGui
 import ImportGui
@@ -22,7 +42,7 @@ except ImportError:
 # USER CONFIGURATION: EXPORT SETTINGS
 # ==========================================
 # Shown in the window title, to be sure FreeCAD is running the latest file
-macroVersion = "2026.12.27e"
+macroVersion = __Version__
 
 # The formats ticked the first time the macro runs. After that the window remembers your choice.
 activeExports = [

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+  <name>3D Printing Project Macros</name>
+  <description>Three macros for 3D printing projects: create the project folders, export many objects at once and open them in the slicer, and take clean pictures of the parts.</description>
+  <version>2026.12.30</version>
+  <date>2026-12-30</date>
+  <maintainer email="rampower02@users.noreply.github.com">rampower02</maintainer>
+  <author>rampower02</author>
+  <license file="LICENSE">GPL-3.0-only</license>
+  <url type="repository" branch="main">https://github.com/rampower02/FreeCAD-macros</url>
+  <url type="bugtracker">https://github.com/rampower02/FreeCAD-macros/issues</url>
+  <url type="readme">https://github.com/rampower02/FreeCAD-macros/blob/main/README.md</url>
+  <icon>images/icon.svg</icon>
+  <tag>3d printing</tag>
+  <tag>export</tag>
+  <tag>slicer</tag>
+  <tag>screenshot</tag>
+  <tag>project</tag>
+  <content>
+    <macro>
+      <name>Project Setup</name>
+      <subdirectory>./</subdirectory>
+      <file>setupMacro.FCmacro</file>
+    </macro>
+    <macro>
+      <name>Export Wizard</name>
+      <subdirectory>./</subdirectory>
+      <file>exportMacro.FCmacro</file>
+    </macro>
+    <macro>
+      <name>Image Wizard</name>
+      <subdirectory>./</subdirectory>
+      <file>imageWizard.FCmacro</file>
+    </macro>
+  </content>
+</package>

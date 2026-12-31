@@ -1,3 +1,23 @@
+# Project Setup
+#
+# Creates the folders of a new project (FreeCAD models, STL file, 3mf, Images...) and saves the
+# document in it. The list of the folders can be changed below.
+#
+# Copyright (C) 2026 rampower02. Written with the help of AI.
+# SPDX-License-Identifier: GPL-3.0-only
+
+__Name__ = "Project Setup"
+__Comment__ = "Creates the folders of a new project and saves the document in it."
+__Author__ = "rampower02"
+__Date__ = "2026-12-30"
+__Version__ = "2026.12.30"
+__License__ = "GPL-3.0-only"
+__Web__ = "https://github.com/rampower02/FreeCAD-macros"
+__Help__ = "Run the macro, write the name of the project and choose the folders to create."
+__Status__ = "Stable"
+__Requires__ = ""
+__Communication__ = "https://github.com/rampower02/FreeCAD-macros/issues"
+
 import FreeCAD
 import FreeCADGui
 import os
